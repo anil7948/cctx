@@ -12,12 +12,13 @@ import { configShow, configGet, configSet } from "./config.js";
 import { uninstall } from "./uninstall.js";
 import { runMcpServer } from "../mcp/server.js";
 import { fmt } from "./format.js";
+import { version } from "../../package.json" assert { type: "json" };
 
 const program = new Command();
 program
   .name("cctx")
   .description("Claude Context Optimizer — local-LLM-backed token reduction for Claude Code")
-  .version("0.1.0");
+  .version(version);
 
 program
   .command("setup")
