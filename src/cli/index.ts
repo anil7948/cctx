@@ -12,7 +12,7 @@ import { configShow, configGet, configSet } from "./config.js";
 import { uninstall } from "./uninstall.js";
 import { runMcpServer } from "../mcp/server.js";
 import { fmt } from "./format.js";
-import { version } from "../../package.json" assert { type: "json" };
+import { version } from "../../package.json" with { type: "json" };
 
 const program = new Command();
 program
