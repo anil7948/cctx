@@ -74,6 +74,25 @@ export function upsertFileIndex(args: {
 /** Search the file index using FTS5 BM25 keyword matching.
  *  Returns rows ordered by relevance (best match first).
  *  Falls back to a LIKE-based scan if FTS5 is unavailable. */
+const FTS_STOPWORDS = new Set([
+  "a", "an", "and", "or", "not", "the", "is", "are", "was", "were", "be", "to",
+  "of", "in", "on", "at", "for", "with", "by", "from", "as", "this", "that",
+  "it", "its", "if", "then", "else", "but", "we", "you", "they", "he", "she",
+  "how", "what", "why", "when", "where", "which", "who", "whom",
+  "do", "does", "did", "can", "could", "should", "would", "may", "might",
+]);
+
+function buildFtsExpression(query: string): string {
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((t) => t.length >= 3 && !FTS_STOPWORDS.has(t));
+  if (tokens.length === 0) return "";
+  // Each token quoted to neutralize FTS5 operator chars. Wildcard suffix to
+  // catch "auth" matching "authentication", "authorize", etc.
+  return tokens.map((t) => `"${t}"*`).join(" OR ");
+}
+
 export function searchFileIndex(
   query: string,
   cwd: string = process.cwd(),
@@ -81,30 +100,56 @@ export function searchFileIndex(
 ): Array<FileIndexRow & { parsed: FileSummary }> {
   const db = getDb(cwd);
   const root = projectRoot(cwd);
-  try {
-    // FTS5 path: BM25-ranked results
-    const rows = db.prepare(`
-      SELECT fi.*
-      FROM file_index fi
-      JOIN file_index_fts fts ON fts.rowid = fi.id
-      WHERE file_index_fts MATCH ?
-        AND fi.project_path = ?
-      ORDER BY rank
-      LIMIT ?
-    `).all(query, root, limit) as FileIndexRow[];
-    return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
-  } catch {
-    // FTS table missing (old DB not yet migrated) — fall back to LIKE scan
-    const like = `%${query.replace(/[%_]/g, "\\$&")}%`;
-    const rows = db.prepare(`
-      SELECT * FROM file_index
-      WHERE project_path = ?
-        AND (file_path LIKE ? ESCAPE '\\' OR summary_json LIKE ? ESCAPE '\\')
-      ORDER BY file_path ASC
-      LIMIT ?
-    `).all(root, like, like, limit) as FileIndexRow[];
-    return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+
+  const ftsExpr = buildFtsExpression(query);
+  if (ftsExpr) {
+    try {
+      const rows = db.prepare(`
+        SELECT fi.*
+        FROM file_index fi
+        JOIN file_index_fts fts ON fts.rowid = fi.id
+        WHERE file_index_fts MATCH ?
+          AND fi.project_path = ?
+        ORDER BY rank
+        LIMIT ?
+      `).all(ftsExpr, root, limit) as FileIndexRow[];
+      if (rows.length > 0) {
+        return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+      }
+      // 0 rows from FTS: fall through to LIKE scan rather than returning empty.
+      // Common when the query is a phrase the indexer never recorded verbatim.
+    } catch {
+      // FTS table missing or query failed — fall through to LIKE scan.
+    }
   }
+
+  // LIKE-based substring scan. Used as the always-reachable fallback so a
+  // free-form description can still find files even when FTS produces nothing.
+  // Each token is OR'd; results ordered by how many tokens matched.
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((t) => t.length >= 3 && !FTS_STOPWORDS.has(t));
+  if (tokens.length === 0) return [];
+
+  const conditions = tokens.map(() => "(lower(file_path) LIKE ? OR lower(summary_json) LIKE ?)").join(" OR ");
+  const score = tokens.map(() => "((lower(file_path) LIKE ?) + (lower(summary_json) LIKE ?))").join(" + ");
+  const params: unknown[] = [];
+  for (const t of tokens) {
+    const like = `%${t.replace(/[%_]/g, "\\$&")}%`;
+    params.push(like, like);
+  }
+  // Push the same params twice — once for WHERE, once for ORDER BY score.
+  const allParams = [root, ...params, ...params];
+  const rows = db.prepare(`
+    SELECT *, (${score}) AS match_score
+    FROM file_index
+    WHERE project_path = ?
+      AND (${conditions})
+    ORDER BY match_score DESC, file_path ASC
+    LIMIT ${limit}
+  `).all(...allParams) as Array<FileIndexRow & { match_score: number }>;
+  return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
 }
 
 export function getFileIndex(filePath: string, cwd: string = process.cwd()): (FileIndexRow & { parsed: FileSummary }) | null {

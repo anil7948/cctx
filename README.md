@@ -28,27 +28,35 @@ All four layers are automatic after `cctx setup`. You never call any tools yours
 
 ---
 
+## What's new in v1.3.0
+
+| Feature | What it does |
+|---------|-------------|
+| **Smaller context pages** | Page size reduced to 20K chars — fixes truncation when Claude Code spills large tool results to a preview file |
+| **Filler note stripping** | Generic notes ("no significant exports", "standard module") are dropped — reduces page weight by ~30% |
+| **Smarter FTS search** | Stopwords filtered, wildcard suffix matching, fallback to token-scored LIKE scan when FTS returns nothing |
+
 ## What's new in v1.2.0
 
 | Feature | What it does |
 |---------|-------------|
-| **FTS5 keyword search** | `get_codebase_context(query: "auth")` returns only relevant files — no paging through 186 files |
-| **Context utilization monitor** | `get_optimized_context` reports % full; warns at 75% to compact before quality degrades |
-| **Session checkpoints** | At flush, cctx synthesizes a "pick up where you left off" note injected at next session start |
-| **Deterministic structural extraction** | File exports/imports now parsed by regex, not LLM — eliminates hallucinated APIs in context |
-| **Safe compression guards** | Identifier-preservation guard blocks compression that drops or invents code symbols |
-| **Zero-touch MCP upgrade** | `npm install -g cctx-optimizer` re-registers MCP server automatically — no `cctx setup` needed |
+| **FTS5 keyword search** | `get_codebase_context(query: "auth")` returns only relevant files |
+| **Context utilization monitor** | `get_optimized_context` warns at 75% capacity to compact before quality degrades |
+| **Session checkpoints** | Synthesizes a "pick up where you left off" note at session start |
+| **Deterministic structural extraction** | Exports/imports parsed by regex — eliminates hallucinated APIs |
+| **Safe compression guards** | Blocks compression that drops or invents code symbols |
+| **Zero-touch MCP upgrade** | `npm install -g cctx-optimizer` re-registers MCP automatically |
 
 ## What's new in v1.1.0
 
 | Feature | What it does |
 |---------|-------------|
-| **Cross-session memory** | Facts extracted at flush stored in `project_knowledge`; persisted into every future `get_codebase_context` |
-| **Session consolidation** | Per-turn ADD/UPDATE/NOOP distillation into `session_knowledge`; context always reflects current-truth decisions |
-| **PostToolUse compress hook** | Auto-registered hook compresses `bash`/`read_file`/`grep` at 60–70% before output enters context |
-| **Paginated codebase index** | 80K chars/page — no truncation on 100+ file projects |
-| **Parallel indexer** | Configurable concurrency (default 4 files); large projects go from hours to minutes |
-| **GPU acceleration** | Explicit `num_gpu` passthrough to all Ollama calls; auto-detects Metal/CUDA |
+| **Cross-session memory** | Project facts persist across sessions via `project_knowledge` |
+| **Session consolidation** | Per-turn summaries distilled into always-current `session_knowledge` |
+| **PostToolUse compress hook** | Auto-compresses `bash`/`read_file`/`grep` output at 60–70% |
+| **Paginated codebase index** | No truncation on 100+ file projects |
+| **Parallel indexer** | Large projects indexed in minutes instead of hours |
+| **GPU acceleration** | Auto-detects Metal/CUDA for Ollama calls |
 
 ---
 

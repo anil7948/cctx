@@ -15,8 +15,39 @@ function formatRelativeTime(ms: number): string {
 }
 
 /** Maximum characters per page for get_codebase_context pagination.
- *  Claude Code's tool-result limit is ~100K chars; we use 80K to leave headroom. */
-export const MAP_PAGE_SIZE_CHARS = 80_000;
+ *  Claude Code spills tool results larger than ~25KB into a <persisted-output>
+ *  file and only shows the agent a 2KB preview — which makes the rest of the
+ *  page unreadable. Keep each page well under that cap. */
+export const MAP_PAGE_SIZE_CHARS = 20_000;
+
+/** Notes that are pure filler — the indexer's LLM emits these when it has
+ *  nothing useful to say. Stripping them drops ~30% of the page weight on
+ *  large repos without losing signal. */
+const FILLER_NOTE_PATTERNS: RegExp[] = [
+  /^no non-obvious/i,
+  /^no significant/i,
+  /^no explicit/i,
+  /^no specific/i,
+  /^none\b/i,
+  /^n\/?a$/i,
+  /^standard\b/i,
+  /^typical\b/i,
+];
+
+function isFillerNote(note: string): boolean {
+  const trimmed = note.trim();
+  if (trimmed.length === 0) return true;
+  return FILLER_NOTE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function renderFileEntry(filePath: string, s: { purpose: string; exports: string[]; side_effects: string[]; notes: string }): string {
+  const lines: string[] = [filePath];
+  if (s.purpose) lines.push(`  ${s.purpose}`);
+  if (s.exports.length) lines.push(`  Exports: ${s.exports.join(", ")}`);
+  if (s.side_effects.length) lines.push(`  Side effects: ${s.side_effects.join("; ")}`);
+  if (s.notes && !isFillerNote(s.notes)) lines.push(`  Notes: ${s.notes}`);
+  return lines.join("\n");
+}
 
 /** Build the full project map and slice it into a page.
  *  page=1 (default) returns the first page.
@@ -48,13 +79,7 @@ export function buildProjectMapPage(
   const sortedDirs = [...grouped.keys()].sort();
   for (const dir of sortedDirs) {
     for (const f of grouped.get(dir)!) {
-      const s = f.parsed;
-      const lines: string[] = [f.file_path];
-      if (s.purpose) lines.push(`  ${s.purpose}`);
-      if (s.exports.length) lines.push(`  Exports: ${s.exports.join(", ")}`);
-      if (s.side_effects.length) lines.push(`  Side effects: ${s.side_effects.join("; ")}`);
-      if (s.notes) lines.push(`  Notes: ${s.notes}`);
-      fileEntries.push(lines.join("\n"));
+      fileEntries.push(renderFileEntry(f.file_path, f.parsed));
     }
   }
 
@@ -155,13 +180,7 @@ export function buildProjectMapForQuery(
     "",
   ];
   for (const f of matches) {
-    const s = f.parsed;
-    const entry: string[] = [f.file_path];
-    if (s.purpose) entry.push(`  ${s.purpose}`);
-    if (s.exports.length) entry.push(`  Exports: ${s.exports.join(", ")}`);
-    if (s.side_effects.length) entry.push(`  Side effects: ${s.side_effects.join("; ")}`);
-    if (s.notes) entry.push(`  Notes: ${s.notes}`);
-    lines.push(entry.join("\n"));
+    lines.push(renderFileEntry(f.file_path, f.parsed));
   }
   lines.push("");
   lines.push("To read any file in full, just ask — Claude Code will fetch it on demand.");
@@ -209,13 +228,7 @@ export function buildProjectMap(cwd: string = process.cwd()): string {
   for (const dir of sortedDirs) {
     const dirFiles = grouped.get(dir)!;
     for (const f of dirFiles) {
-      const s = f.parsed;
-      const lines: string[] = [f.file_path];
-      if (s.purpose) lines.push(`  ${s.purpose}`);
-      if (s.exports.length) lines.push(`  Exports: ${s.exports.join(", ")}`);
-      if (s.side_effects.length) lines.push(`  Side effects: ${s.side_effects.join("; ")}`);
-      if (s.notes) lines.push(`  Notes: ${s.notes}`);
-      sections.push(lines.join("\n"));
+      sections.push(renderFileEntry(f.file_path, f.parsed));
     }
   }
   sections.push("");
