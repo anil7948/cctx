@@ -9,6 +9,7 @@ import { triggerIndexTool } from "./trigger-index.js";
 import { getIndexStatusTool } from "./get-index-status.js";
 import { compressToolResultTool } from "./compress-tool-result.js";
 import { getCompressionStatsTool } from "./get-compression-stats.js";
+import { searchCodeTool } from "./search-code.js";
 
 export interface ToolDef {
   name: string;
@@ -33,6 +34,7 @@ export const tools: ToolDef[] = [
   getIndexStatusTool,
   compressToolResultTool,
   getCompressionStatsTool,
+  searchCodeTool,
 ];
 
 const byName = new Map(tools.map((t) => [t.name, t]));

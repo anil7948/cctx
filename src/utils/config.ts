@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { paths, projectConfigPath, ensureCctxDirs, ensureProjectDirs } from "./paths.js";
 
-export const CONFIG_SCHEMA_VERSION = 3;
+export const CONFIG_SCHEMA_VERSION = 4;
 
 export interface CctxConfig {
   /** Schema version of the persisted config. Bumped when defaults change in a
@@ -34,7 +34,6 @@ export interface CctxConfig {
     extensions: string[];
     excludeDirs: string[];
     maxFileSizeKb: number;
-    watchOnDaemon: boolean;
     indexingPrompt: "default" | string;
   };
   toolCompression: {
@@ -70,6 +69,59 @@ export interface CctxConfig {
     maxSessionKnowledge: number;
     /** Skip session consolidation until the session has at least N summarized turns. Default: 2 */
     consolidationMinTurns: number;
+  };
+  search: {
+    /** Master switch for the search_code MCP tool. */
+    enabled: boolean;
+    /** Default token budget for a search_code result. Clamped to 500–4000 per call. */
+    maxResultTokens: number;
+    /** Ask the local LLM to rerank candidate snippets (selector only — never
+     *  rewrites snippet text). Off by default: deterministic ranking is fast
+     *  and good enough for identifier-shaped queries. */
+    rerank: boolean;
+    /** Budget for the rerank call before falling back to deterministic order. */
+    rerankTimeoutMs: number;
+    /** Override path to a ripgrep binary. Empty = auto-detect
+     *  (@vscode/ripgrep, then `rg` on PATH, then FTS-only). */
+    ripgrepPath: string;
+  };
+  intentSelection: {
+    /** Intent-aware line selection in the compress hook: the local LLM picks
+     *  relevant line RANGES from oversized tool output given the current user
+     *  prompt; output is always a verbatim subset of the raw lines. */
+    enabled: boolean;
+    /** Tool types eligible for LLM line selection. read_file is deliberately
+     *  excluded in v1 — edits need real file content. */
+    tools: string[];
+    /** Budget for the selection call before falling back to deterministic truncation. */
+    timeoutMs: number;
+    /** Maximum total lines the selector may keep. */
+    maxSelectedLines: number;
+  };
+  enforcement: {
+    /** PreToolUse enforcement level:
+     *  - "strict": deny Grep / standalone Bash grep+rg, redirecting to
+     *    search_code (with top results embedded in the deny reason).
+     *  - "suggest": allow everything, inject a reminder to prefer search_code.
+     *  - "off": hook exits silently.
+     *  The hook stays registered in all modes — changing this key takes
+     *  effect immediately without touching Claude settings. */
+    mode: "off" | "suggest" | "strict";
+    /** In strict mode, also deny standalone `grep`/`rg`/`git grep` Bash commands
+     *  (pipe filters like `cmd | grep x` are always allowed). */
+    denyBashGrep: boolean;
+    /** Separately opt-in: deny full-file Reads (no offset/limit) of indexed code
+     *  files longer than largeReadLines. One-shot per file per session — a
+     *  retry is always allowed, so edits can never be blocked. */
+    strictRead: boolean;
+    /** Line-count threshold for strictRead denials. */
+    largeReadLines: number;
+    /** Run search_code inline on denial and embed the top results in the deny
+     *  reason, so the model often needs no follow-up call at all. */
+    embedResultsInDeny: boolean;
+    /** Circuit breaker: after this many denials of the same fingerprint
+     *  (tool + normalized pattern) in a session, allow it through. */
+    maxDenialsPerTarget: number;
   };
 }
 
@@ -109,9 +161,25 @@ export const DEFAULT_CONFIG: CctxConfig = {
       // Docs
       ".md", ".mdx", ".rst", ".txt",
     ],
-    excludeDirs: ["node_modules", ".git", "dist", "build", "__pycache__", ".next", ".cctx", "coverage", "target"],
+    excludeDirs: [
+      // VCS
+      ".git",
+      // Package managers / deps
+      "node_modules", "vendor", ".yarn", ".npm", ".pnpm-store",
+      // Python envs / caches
+      ".venv", "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+      // Build outputs
+      "dist", "build", "out", ".next", "target", "coverage",
+      // Infrastructure
+      ".terraform",
+      // IDE / editor config
+      ".vscode", ".idea",
+      // Claude / cctx
+      ".claude", ".cctx",
+      // CI / repo metadata
+      ".github", ".gitlab",
+    ],
     maxFileSizeKb: 200,
-    watchOnDaemon: false,
     indexingPrompt: "default",
   },
   toolCompression: {
@@ -140,6 +208,27 @@ export const DEFAULT_CONFIG: CctxConfig = {
     maxProjectKnowledge: 20,
     maxSessionKnowledge: 30,
     consolidationMinTurns: 2,
+  },
+  search: {
+    enabled: true,
+    maxResultTokens: 2000,
+    rerank: false,
+    rerankTimeoutMs: 3000,
+    ripgrepPath: "",
+  },
+  intentSelection: {
+    enabled: true,
+    tools: ["bash", "grep"],
+    timeoutMs: 5000,
+    maxSelectedLines: 80,
+  },
+  enforcement: {
+    mode: "strict",
+    denyBashGrep: true,
+    strictRead: false,
+    largeReadLines: 1500,
+    embedResultsInDeny: true,
+    maxDenialsPerTarget: 2,
   },
 };
 
@@ -208,6 +297,11 @@ function migrateConfig(persisted: Record<string, unknown>): { migrated: Record<s
   }
 
   if (touched) out.toolCompression = tc;
+
+  // v3 → v4: new search / intentSelection / enforcement blocks. Purely additive —
+  // deepMerge in loadConfig() already fills absent blocks from DEFAULT_CONFIG, so
+  // no per-field work is needed here. The version bump alone records the upgrade.
+
   out.version = CONFIG_SCHEMA_VERSION;
   // version bump alone is also a change to persist — keeps subsequent loads fast.
   return { migrated: out, changed: true };

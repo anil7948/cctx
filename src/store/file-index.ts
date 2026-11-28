@@ -58,12 +58,14 @@ export function upsertFileIndex(args: {
       db.prepare(`DELETE FROM file_index_fts WHERE rowid = ?`).run(existing.id);
     }
     db.prepare(
-      `INSERT INTO file_index_fts(rowid, file_path, purpose, exports, notes) VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO file_index_fts(rowid, file_path, purpose, exports, key_imports, side_effects, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(
       newRow.id,
       args.filePath,
       args.summary.purpose ?? "",
       Array.isArray(args.summary.exports) ? args.summary.exports.join(" ") : "",
+      Array.isArray(args.summary.key_imports) ? args.summary.key_imports.join(" ") : "",
+      Array.isArray(args.summary.side_effects) ? args.summary.side_effects.join(" ") : "",
       args.summary.notes ?? "",
     );
   } catch {
@@ -82,15 +84,21 @@ const FTS_STOPWORDS = new Set([
   "do", "does", "did", "can", "could", "should", "would", "may", "might",
 ]);
 
-function buildFtsExpression(query: string): string {
-  const tokens = query
+export function buildFtsTokens(query: string): string[] {
+  return query
     .toLowerCase()
     .split(/[^a-z0-9_]+/)
     .filter((t) => t.length >= 3 && !FTS_STOPWORDS.has(t));
-  if (tokens.length === 0) return "";
-  // Each token quoted to neutralize FTS5 operator chars. Wildcard suffix to
-  // catch "auth" matching "authentication", "authorize", etc.
-  return tokens.map((t) => `"${t}"*`).join(" OR ");
+}
+
+function buildFtsExpression(tokens: string[]): { and: string; or: string } {
+  const quoted = tokens.map((t) => `"${t}"*`);
+  return {
+    // Space-separated = implicit AND in FTS5; requires all tokens to appear.
+    and: quoted.join(" "),
+    // OR fallback for partial matches; filtered by coverage after retrieval.
+    or: quoted.join(" OR "),
+  };
 }
 
 export function searchFileIndex(
@@ -101,37 +109,63 @@ export function searchFileIndex(
   const db = getDb(cwd);
   const root = projectRoot(cwd);
 
-  const ftsExpr = buildFtsExpression(query);
-  if (ftsExpr) {
-    try {
-      const rows = db.prepare(`
-        SELECT fi.*
-        FROM file_index fi
-        JOIN file_index_fts fts ON fts.rowid = fi.id
-        WHERE file_index_fts MATCH ?
-          AND fi.project_path = ?
-        ORDER BY rank
-        LIMIT ?
-      `).all(ftsExpr, root, limit) as FileIndexRow[];
-      if (rows.length > 0) {
-        return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
-      }
-      // 0 rows from FTS: fall through to LIKE scan rather than returning empty.
-      // Common when the query is a phrase the indexer never recorded verbatim.
-    } catch {
-      // FTS table missing or query failed — fall through to LIKE scan.
-    }
-  }
-
-  // LIKE-based substring scan. Used as the always-reachable fallback so a
-  // free-form description can still find files even when FTS produces nothing.
-  // Each token is OR'd; results ordered by how many tokens matched.
-  const tokens = query
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/)
-    .filter((t) => t.length >= 3 && !FTS_STOPWORDS.has(t));
+  const tokens = buildFtsTokens(query);
   if (tokens.length === 0) return [];
 
+  // Minimum number of query tokens a file must match in OR/LIKE fallback.
+  // Single-token queries: must match 1. Multi-token: must match at least half.
+  const minCoverage = Math.max(1, Math.ceil(tokens.length / 2));
+
+  function coverageFilter(rows: Array<FileIndexRow & { parsed: FileSummary }>): typeof rows {
+    if (tokens.length <= 1) return rows;
+    return rows.filter((r) => {
+      const text = [
+        r.parsed.purpose ?? "",
+        r.parsed.notes ?? "",
+        Array.isArray(r.parsed.exports) ? r.parsed.exports.join(" ") : "",
+        Array.isArray(r.parsed.key_imports) ? r.parsed.key_imports.join(" ") : "",
+        Array.isArray(r.parsed.side_effects) ? r.parsed.side_effects.join(" ") : "",
+        r.file_path,
+      ].join(" ").toLowerCase();
+      return tokens.filter((t) => text.includes(t)).length >= minCoverage;
+    });
+  }
+
+  const { and: andExpr, or: orExpr } = buildFtsExpression(tokens);
+  try {
+    // 1. Strict AND — only files where every query token appears in the summary.
+    const andRows = db.prepare(`
+      SELECT fi.*
+      FROM file_index fi
+      JOIN file_index_fts fts ON fts.rowid = fi.id
+      WHERE file_index_fts MATCH ?
+        AND fi.project_path = ?
+      ORDER BY rank
+      LIMIT ?
+    `).all(andExpr, root, limit) as FileIndexRow[];
+    if (andRows.length > 0) {
+      return andRows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+    }
+
+    // 2. OR fallback — fetch more candidates, then filter by token coverage.
+    const orRows = db.prepare(`
+      SELECT fi.*
+      FROM file_index fi
+      JOIN file_index_fts fts ON fts.rowid = fi.id
+      WHERE file_index_fts MATCH ?
+        AND fi.project_path = ?
+      ORDER BY rank
+      LIMIT ?
+    `).all(orExpr, root, limit * 3) as FileIndexRow[];
+    const orParsed = orRows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+    const covered = coverageFilter(orParsed).slice(0, limit);
+    if (covered.length > 0) return covered;
+    // 0 rows from FTS: fall through to LIKE scan rather than returning empty.
+  } catch {
+    // FTS table missing or query failed — fall through to LIKE scan.
+  }
+
+  // LIKE-based substring scan. Each token is OR'd; results filtered by coverage.
   const conditions = tokens.map(() => "(lower(file_path) LIKE ? OR lower(summary_json) LIKE ?)").join(" OR ");
   const score = tokens.map(() => "((lower(file_path) LIKE ?) + (lower(summary_json) LIKE ?))").join(" + ");
   const params: unknown[] = [];
@@ -139,17 +173,17 @@ export function searchFileIndex(
     const like = `%${t.replace(/[%_]/g, "\\$&")}%`;
     params.push(like, like);
   }
-  // Push the same params twice — once for WHERE, once for ORDER BY score.
   const allParams = [root, ...params, ...params];
-  const rows = db.prepare(`
+  const likeRows = db.prepare(`
     SELECT *, (${score}) AS match_score
     FROM file_index
     WHERE project_path = ?
       AND (${conditions})
     ORDER BY match_score DESC, file_path ASC
-    LIMIT ${limit}
+    LIMIT ${limit * 3}
   `).all(...allParams) as Array<FileIndexRow & { match_score: number }>;
-  return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+  const likeParsed = likeRows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as FileSummary }));
+  return coverageFilter(likeParsed).slice(0, limit);
 }
 
 export function getFileIndex(filePath: string, cwd: string = process.cwd()): (FileIndexRow & { parsed: FileSummary }) | null {

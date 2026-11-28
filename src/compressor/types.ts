@@ -14,6 +14,8 @@ export interface CompressionInput {
   filePath?: string;
   exitCode?: number;
   command?: string;
+  /** Current user prompt(s) — enables intent-aware LLM line selection. */
+  intent?: string;
 }
 
 export interface CompressionResult {

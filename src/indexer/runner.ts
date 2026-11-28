@@ -1,12 +1,18 @@
 import { readFileSync } from "node:fs";
 import { walkProject } from "./walker.js";
 import { summarizeFile } from "./file-summarizer.js";
+import { chunkFileWithLines } from "./chunker.js";
 import {
   upsertFileIndex,
   getFileIndex,
   deleteMissingFiles,
   recordIndexRun,
 } from "../store/file-index.js";
+import {
+  replaceFileChunks,
+  deleteMissingChunkFiles,
+  listUnchunkedFiles,
+} from "../store/code-chunks.js";
 import { projectRoot } from "../utils/paths.js";
 import { log } from "../utils/logger.js";
 import { loadConfig } from "../utils/config.js";
@@ -35,6 +41,12 @@ export async function runIndex(opts: IndexRunOptions = {}): Promise<IndexRunResu
 
   const presentPaths = new Set(files.map((f) => f.relPath));
   const filesRemoved = deleteMissingFiles(presentPaths, cwd);
+  deleteMissingChunkFiles(presentPaths, cwd);
+
+  // Upgrade back-fill: files whose summary is current (so they'll be skipped
+  // below) but that predate the code_chunks index. Chunking is regex-only —
+  // no LLM — so this is cheap and works even when Ollama is down.
+  const unchunked = new Set(listUnchunkedFiles(cwd));
 
   let indexed = 0;
   let skipped = 0;
@@ -49,6 +61,14 @@ export async function runIndex(opts: IndexRunOptions = {}): Promise<IndexRunResu
     if (!opts.force) {
       const existing = getFileIndex(file.relPath, cwd);
       if (existing && existing.file_mtime === file.mtime && existing.file_size === file.size) {
+        if (unchunked.has(file.relPath)) {
+          try {
+            const content = readFileSync(file.absPath, "utf8");
+            replaceFileChunks({ filePath: file.relPath, mtime: file.mtime, chunks: chunkFileWithLines(content) }, cwd);
+          } catch {
+            // Back-fill failure is non-fatal; the file re-chunks on next content change.
+          }
+        }
         skipped++;
         done++;
         opts.onFile?.(file.relPath, "skipped", { done, total });
@@ -68,8 +88,9 @@ export async function runIndex(opts: IndexRunOptions = {}): Promise<IndexRunResu
     while (queue.length > 0) {
       const file = queue.shift()!;
       done++;
+      let content: string | null = null;
       try {
-        const content = readFileSync(file.absPath, "utf8");
+        content = readFileSync(file.absPath, "utf8");
         const summary = await summarizeFile(file.relPath, content);
         upsertFileIndex(
           { filePath: file.relPath, mtime: file.mtime, size: file.size, summary },
@@ -82,6 +103,11 @@ export async function runIndex(opts: IndexRunOptions = {}): Promise<IndexRunResu
         failures.push({ path: file.relPath, error: err });
         opts.onFile?.(file.relPath, "failed", { done, total });
         log.warn(`Index failed for ${file.relPath}: ${err}`);
+      }
+      // Chunk regardless of summarization success — chunking is deterministic
+      // and must not depend on Ollama being reachable.
+      if (content !== null) {
+        replaceFileChunks({ filePath: file.relPath, mtime: file.mtime, chunks: chunkFileWithLines(content) }, cwd);
       }
     }
   }

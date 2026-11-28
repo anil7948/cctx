@@ -1,6 +1,7 @@
 import { compress } from "../compressor/dispatcher.js";
 import { recordCompression } from "../store/tool-compressions.js";
 import { getOrCreateActiveSession } from "../store/sessions.js";
+import { latestIntents } from "../store/session-intents.js";
 import { loadConfig } from "../utils/config.js";
 import { estimateTokens } from "../utils/tokenizer.js";
 import type { ToolType } from "../compressor/types.js";
@@ -19,15 +20,15 @@ const TOOL_TYPE_MAP: Record<string, ToolType> = {
   Glob: "list_dir",
 };
 
-// Per-tool minimum line counts before we attempt compression. Read carries the
-// highest semantic density per line — corrupting a Read substitutes wrong code
-// into the model context — so we set a much higher floor. Bash/Grep/Glob are
-// log-shaped and tolerate aggressive truncation.
+// Per-tool minimum line counts before we attempt compression. The file compressor
+// uses only deterministic strategies (cache-hit SQLite summary, or raw passthrough) —
+// no LLM is involved, so there is no hallucination risk. The old 200-line floor
+// was guarding against an LLM path that has since been removed.
 const MIN_LINES_BY_TOOL: Record<ToolType, number> = {
   bash: 30,
   grep: 30,
   list_dir: 30,
-  read_file: 200,
+  read_file: 50,
   test_runner: 30,
   web: 30,
   unknown: Number.POSITIVE_INFINITY,
@@ -58,7 +59,7 @@ const ALLOWED_STRATEGIES_BY_TOOL: Record<ToolType, RegExp | null> = {
  *
  * Returns true if the substitution is safe.
  */
-function passesIdentifierGuard(raw: string, compressed: string): boolean {
+function passesIdentifierGuard(raw: string, compressed: string, opts: { skipRetention?: boolean } = {}): boolean {
   // Cheap check: only run on code-shaped content. If the raw output is mostly
   // log lines we skip the guard — log compression is allowed to drop lines.
   const looksLikeCode = /\b(import|export|function|class|def|func|package)\b/.test(raw);
@@ -81,11 +82,16 @@ function passesIdentifierGuard(raw: string, compressed: string): boolean {
   // Drop-rate check: compressed output should retain at least 60% of the
   // raw's identifiers. Cache-hit summaries legitimately drop more, but they
   // declare themselves "file:cache-hit" and are exempt elsewhere; this
-  // guard is a backstop.
-  let retained = 0;
-  for (const id of rawIds) if (compIds.has(id)) retained++;
-  const retentionRatio = retained / rawIds.size;
-  if (retentionRatio < 0.6) return false;
+  // guard is a backstop. LLM line SELECTION legitimately drops >40% too (it
+  // keeps a verbatim subset), so llm-select strategies skip only this half —
+  // the invented-identifier check above still applies to them: a verbatim
+  // subset can never invent, and if it does the selector is broken.
+  if (!opts.skipRetention) {
+    let retained = 0;
+    for (const id of rawIds) if (compIds.has(id)) retained++;
+    const retentionRatio = retained / rawIds.size;
+    if (retentionRatio < 0.6) return false;
+  }
 
   return true;
 }
@@ -140,9 +146,17 @@ export async function compressHook(): Promise<void> {
   const command = typeof toolInput.command === "string" ? toolInput.command : undefined;
   const filePath = typeof toolInput.file_path === "string" ? toolInput.file_path : undefined;
 
+  // Current task intent, captured by the UserPromptSubmit hook — enables
+  // intent-aware LLM line selection in the dispatcher. Best-effort.
+  let intent: string | undefined;
+  try {
+    const claudeSessionId = String(payload.session_id ?? "");
+    if (claudeSessionId) intent = latestIntents(claudeSessionId, 1)[0];
+  } catch { /* selector falls back to deterministic truncation */ }
+
   let result: Awaited<ReturnType<typeof compress>>;
   try {
-    result = await compress({ toolType, rawOutput: toolContent, command, filePath });
+    result = await compress({ toolType, rawOutput: toolContent, command, filePath, intent });
   } catch {
     process.exit(0);
   }
@@ -156,8 +170,13 @@ export async function compressHook(): Promise<void> {
   // Identifier-preservation guard — block substitutions that drop or invent
   // too many identifiers relative to the raw output. Cache-hit summaries
   // declare themselves and are exempt (they intentionally don't contain the
-  // file body).
-  if (result.strategy !== "file:cache-hit" && !passesIdentifierGuard(toolContent, result.compressed)) {
+  // file body). llm-select strategies keep a verbatim subset, so they skip
+  // the retention half but must still pass the invented-identifier check.
+  const isLlmSelect = /:llm-select$/.test(result.strategy);
+  if (
+    result.strategy !== "file:cache-hit" &&
+    !passesIdentifierGuard(toolContent, result.compressed, { skipRetention: isLlmSelect })
+  ) {
     process.exit(0);
   }
 

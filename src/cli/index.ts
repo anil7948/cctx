@@ -90,6 +90,22 @@ sessionCmd
   });
 
 sessionCmd
+  .command("pretool-hook")
+  .description("Called by Claude Code PreToolUse hook — enforces search_code over grep/rg loops (see config enforcement.mode)")
+  .action(async () => {
+    const { pretoolHook } = await import("./pretool-hook.js");
+    await pretoolHook();
+  });
+
+sessionCmd
+  .command("prompt-hook")
+  .description("Called by Claude Code UserPromptSubmit hook — records task intent and warms the local model")
+  .action(async () => {
+    const { promptHook } = await import("./prompt-hook.js");
+    await promptHook();
+  });
+
+sessionCmd
   .command("export")
   .option("--session-id <id>")
   .option("--format <fmt>", "json or md", "md")
@@ -101,6 +117,23 @@ sessionCmd
       out: opts.out,
     }),
   );
+
+program
+  .command("search <query...>")
+  .description("Debug the search_code pipeline: ranked verbatim snippets for a query")
+  .option("--max-tokens <n>", "Result token budget (500–4000)")
+  .option("--path-prefix <prefix>", "Restrict to files under this project-relative prefix")
+  .action(async (queryWords: string[], opts: { maxTokens?: string; pathPrefix?: string }) => {
+    const { searchCode } = await import("../search/engine.js");
+    const result = await searchCode(queryWords.join(" "), {
+      maxTokens: opts.maxTokens ? Number.parseInt(opts.maxTokens, 10) : undefined,
+      pathPrefix: opts.pathPrefix,
+    });
+    console.log(result.text);
+    console.error(
+      `\n[${result.snippetCount} snippets, ${result.resultTokens} tokens; baseline grep+read loop ≈ ${result.baselineTokens} tokens]`,
+    );
+  });
 
 program
   .command("inject")

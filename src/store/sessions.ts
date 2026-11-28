@@ -8,6 +8,7 @@ export interface SessionRow {
   created_at: number;
   last_active: number;
   model_used: string | null;
+  last_knowledge_extract_summary_count: number;
 }
 
 const NEW_SESSION_GAP_MS = 30 * 60 * 1000;
@@ -22,11 +23,11 @@ export function createSession(model: string | null, cwd: string = process.cwd())
     created_at: now,
     last_active: now,
     model_used: model,
+    last_knowledge_extract_summary_count: 0,
   };
   db.prepare(
     `INSERT INTO sessions (id, project_path, created_at, last_active, model_used) VALUES (?, ?, ?, ?, ?)`,
   ).run(row.id, row.project_path, row.created_at, row.last_active, row.model_used);
-  db.prepare(`INSERT INTO session_stats (session_id) VALUES (?)`).run(row.id);
   return row;
 }
 
@@ -48,6 +49,11 @@ export function getOrCreateActiveSession(model: string | null, cwd: string = pro
 export function touchSession(id: string, cwd: string = process.cwd()): void {
   const db = getDb(cwd);
   db.prepare(`UPDATE sessions SET last_active = ? WHERE id = ?`).run(Date.now(), id);
+}
+
+export function markKnowledgeExtracted(id: string, summaryCount: number, cwd: string = process.cwd()): void {
+  const db = getDb(cwd);
+  db.prepare(`UPDATE sessions SET last_knowledge_extract_summary_count = ? WHERE id = ?`).run(summaryCount, id);
 }
 
 export function listSessions(cwd: string = process.cwd()): SessionRow[] {

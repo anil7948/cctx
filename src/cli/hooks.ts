@@ -24,6 +24,44 @@ interface ClaudeSettings {
 
 const CCTX_HOOK_MARKER = "cctx session hook-stop";
 const CCTX_COMPRESS_HOOK_MARKER = "cctx session compress-hook";
+const CCTX_PRETOOL_HOOK_MARKER = "cctx session pretool-hook";
+const CCTX_PROMPT_HOOK_MARKER = "cctx session prompt-hook";
+
+/** Remove all cctx entries for `marker` from an event's hook groups, then
+ *  append a fresh group. The shared shape of every register function. */
+function upsertHookGroup(
+  cfg: ClaudeSettings,
+  event: string,
+  marker: string,
+  group: HookGroup,
+): void {
+  cfg.hooks = cfg.hooks ?? {};
+  const existing: HookGroup[] = cfg.hooks[event] ?? [];
+  const filtered = existing
+    .map((g) => ({ ...g, hooks: g.hooks.filter((h) => !h.command.includes(marker)) }))
+    .filter((g) => g.hooks.length > 0);
+  filtered.push(group);
+  cfg.hooks[event] = filtered;
+}
+
+function removeHookGroup(event: string, marker: string): void {
+  if (!existsSync(paths.claudeSettings)) return;
+  const cfg = readSettings();
+  const groups = cfg.hooks?.[event];
+  if (!groups) return;
+  const filtered = groups
+    .map((g) => ({ ...g, hooks: g.hooks.filter((h) => !h.command.includes(marker)) }))
+    .filter((g) => g.hooks.length > 0);
+  if (filtered.length === 0) delete cfg.hooks![event];
+  else cfg.hooks![event] = filtered;
+  writeSettings(cfg);
+}
+
+function isHookRegistered(event: string, marker: string): boolean {
+  if (!existsSync(paths.claudeSettings)) return false;
+  const groups = readSettings().hooks?.[event] ?? [];
+  return groups.some((g) => g.hooks.some((h) => h.command.includes(marker)));
+}
 
 function readSettings(): ClaudeSettings {
   if (!existsSync(paths.claudeSettings)) return {};
@@ -153,4 +191,46 @@ export function isStopHookRegistered(): boolean {
   return stop.some((group) =>
     group.hooks.some((h) => h.command.includes(CCTX_HOOK_MARKER)),
   );
+}
+
+/** PreToolUse enforcement hook. Always registered — the handler consults
+ *  cctx config (enforcement.mode) on every call, so users toggle behavior
+ *  with `cctx config set enforcement.mode strict|suggest|off` without
+ *  touching Claude settings. */
+export function registerPreToolHook(cctxBinaryPath: string): void {
+  const cfg = readSettings();
+  upsertHookGroup(cfg, "PreToolUse", CCTX_PRETOOL_HOOK_MARKER, {
+    matcher: "Grep|Bash|Read",
+    hooks: [{ type: "command", command: `${cctxBinaryPath} session pretool-hook`, timeout: 15 }],
+  });
+  writeSettings(cfg);
+  log.info(`PreToolUse enforcement hook registered in ${paths.claudeSettings}`);
+}
+
+export function unregisterPreToolHook(): void {
+  removeHookGroup("PreToolUse", CCTX_PRETOOL_HOOK_MARKER);
+}
+
+export function isPreToolHookRegistered(): boolean {
+  return isHookRegistered("PreToolUse", CCTX_PRETOOL_HOOK_MARKER);
+}
+
+/** UserPromptSubmit hook: records the prompt as session intent and warms the
+ *  local model. Prints nothing, so it never injects context. */
+export function registerPromptHook(cctxBinaryPath: string): void {
+  const cfg = readSettings();
+  upsertHookGroup(cfg, "UserPromptSubmit", CCTX_PROMPT_HOOK_MARKER, {
+    matcher: "",
+    hooks: [{ type: "command", command: `${cctxBinaryPath} session prompt-hook`, timeout: 10 }],
+  });
+  writeSettings(cfg);
+  log.info(`UserPromptSubmit intent hook registered in ${paths.claudeSettings}`);
+}
+
+export function unregisterPromptHook(): void {
+  removeHookGroup("UserPromptSubmit", CCTX_PROMPT_HOOK_MARKER);
+}
+
+export function isPromptHookRegistered(): boolean {
+  return isHookRegistered("UserPromptSubmit", CCTX_PROMPT_HOOK_MARKER);
 }

@@ -10,6 +10,9 @@ export interface GenerateOptions {
   numCtx?: number;
   numGpu?: number;   // -1 = all available GPU layers, 0 = CPU only; Ollama auto-detects if omitted
   timeoutMs?: number;
+  /** How long Ollama keeps the model loaded after this call (e.g. "30m").
+   *  Hot-path callers set this so the next hook invocation skips model load. */
+  keepAlive?: string;
 }
 
 export interface GenerateResult {
@@ -84,6 +87,7 @@ export class OllamaClient {
           system: opts.system,
           stream: false,
           format: opts.format,
+          ...(opts.keepAlive !== undefined && { keep_alive: opts.keepAlive }),
           options: {
             temperature: opts.temperature ?? 0.2,
             num_ctx: opts.numCtx ?? 4096,

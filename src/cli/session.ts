@@ -5,7 +5,9 @@ import { listSessions, getSession, getOrCreateActiveSession } from "../store/ses
 import { listTurns, recordTurn } from "../store/turns.js";
 import { listSummaries } from "../store/summaries.js";
 import { compressionStatsForSession } from "../store/tool-compressions.js";
-import { flushSession as flushQueue, queueSummarization } from "../summarizer/queue.js";
+import { sumAvoidedBySession } from "../store/avoided-events.js";
+import { flushSession as flushQueue } from "../summarizer/queue.js";
+import { runIndex } from "../indexer/runner.js";
 import { fmt, formatTokens, formatPercent } from "./format.js";
 import { buildProjectMap } from "../indexer/map-builder.js";
 import { estimateTokens } from "../utils/tokenizer.js";
@@ -85,7 +87,17 @@ function printSessionStats(sessionId: string): void {
   console.log(`  After summary:   ${formatTokens(compressedTurns)}`);
   console.log(`  Saved:           ${formatTokens(layer3Saved)} (${formatPercent(layer3Saved, rawTurns)})`);
   console.log("");
-  console.log(fmt.bold("Grand total"));
+  console.log(fmt.bold("Layer 4 — avoided retrieval (estimated)"));
+  const avoided = sumAvoidedBySession(sessionId);
+  if (avoided.searchCodeCalls === 0 && avoided.deniedToolCalls === 0) {
+    console.log("  (no search_code calls or enforcement denials recorded)");
+  } else {
+    console.log(`  search_code:     ${avoided.searchCodeCalls} calls`);
+    console.log(`  denied greps:    ${avoided.deniedToolCalls}`);
+    console.log(`  Est. avoided:    ~${formatTokens(avoided.avoidedTokens)} (grep+read loops that never ran — estimate, not summed below)`);
+  }
+  console.log("");
+  console.log(fmt.bold("Grand total (measured only)"));
   console.log(`  Saved:           ${formatTokens(grandSaved)} of ${formatTokens(grandRaw)} (${formatPercent(grandSaved, grandRaw)})`);
 }
 
@@ -215,6 +227,42 @@ export async function hookStop(): Promise<void> {
     process.exit(0);
   }
 
+  // Resolve cwd from any transcript line, independent of whether this turn's
+  // text can be extracted below. A turn that ends without recordable text
+  // (interrupted, tool-only, malformed) must still keep the index fresh —
+  // reindexing was previously gated behind the same checks as turn recording,
+  // so any of those early exits silently starved the index of updates.
+  let cwd = process.cwd();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const c = lines[i]?.cwd;
+    if (typeof c === "string" && c) {
+      cwd = c;
+      break;
+    }
+  }
+
+  const cfg = loadConfig(cwd);
+
+  // Incremental reindex — runIndex() with force:false only re-summarizes files
+  // whose mtime/size changed, so this is cheap even on every Stop. Fire-and-forget:
+  // a stale-by-one-turn index is fine, and we don't want to add reindex latency
+  // to every turn. Started before turn extraction so it isn't cut short by an
+  // early process.exit() below; awaited (with the flush) at the end instead.
+  const reindexPromise = cfg.codebaseIndex.enabled
+    ? runIndex({ cwd }).catch((e) => log.warn(`hookStop: background reindex failed: ${(e as Error).message}`))
+    : Promise.resolve();
+
+  // Wait up to 10s for reindex + summarization + knowledge promotion to drain
+  // so summaries/checkpoints are ready at next session start. flushSession()
+  // covers turn summarization (Layer 3), project-knowledge extraction, and
+  // session checkpoint building.
+  const FLUSH_TIMEOUT_MS = 10_000;
+  const finish = (flushPromise: Promise<unknown> = Promise.resolve()): Promise<void> =>
+    Promise.race([
+      Promise.all([reindexPromise, flushPromise]),
+      new Promise<void>((resolve) => setTimeout(resolve, FLUSH_TIMEOUT_MS)),
+    ]).then(() => undefined, () => undefined);
+
   // Find the last assistant entry and the user entry immediately before it
   const messages = lines.filter((e) => e.type === "user" || e.type === "assistant");
   let lastAssistantIdx = -1;
@@ -224,7 +272,7 @@ export async function hookStop(): Promise<void> {
       break;
     }
   }
-  if (lastAssistantIdx === -1) process.exit(0);
+  if (lastAssistantIdx === -1) return finish();
 
   let lastUserIdx = -1;
   for (let i = lastAssistantIdx - 1; i >= 0; i--) {
@@ -233,23 +281,20 @@ export async function hookStop(): Promise<void> {
       break;
     }
   }
-  if (lastUserIdx === -1) process.exit(0);
+  if (lastUserIdx === -1) return finish();
 
   const userEntry = messages[lastUserIdx]!;
   const assistantEntry = messages[lastAssistantIdx]!;
 
   const prompt = extractText(userEntry.message!.content);
   const response = extractText(assistantEntry.message!.content);
-  if (!prompt.trim() || !response.trim()) process.exit(0);
+  if (!prompt.trim() || !response.trim()) return finish();
 
-  // Use the cwd from the transcript entry so the right project DB is used
-  const cwd = userEntry.cwd ?? assistantEntry.cwd ?? process.cwd();
-
-  const cfg = loadConfig(cwd);
   const session = getOrCreateActiveSession(cfg.model.active, cwd);
   const tokens = estimateTokens(prompt) + estimateTokens(response);
   recordTurn({ sessionId: session.id, prompt, response, rawTokensEst: tokens }, cwd);
-  queueSummarization(session.id, cwd).catch(() => undefined);
+
+  await finish(flushQueue(session.id, cwd));
 }
 
 export function sessionExport(args: { sessionId?: string; format: "json" | "md"; out?: string }): void {

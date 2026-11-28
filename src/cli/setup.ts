@@ -6,7 +6,7 @@ import { clientFromConfig } from "../ollama/client.js";
 import { loadConfig, saveGlobalConfig } from "../utils/config.js";
 import { registerMcpServer, installSlashCommand } from "../mcp/register.js";
 import { registerGlobalInstructions } from "./global-instructions.js";
-import { registerStopHook, registerCompressHook } from "./hooks.js";
+import { registerStopHook, registerCompressHook, registerPreToolHook, registerPromptHook } from "./hooks.js";
 import { runIndex } from "../indexer/runner.js";
 import { summarizeTurn } from "../summarizer/engine.js";
 import { fmt, formatBytes } from "./format.js";
@@ -107,6 +107,24 @@ export async function runSetup(opts: { model?: string; yes?: boolean }): Promise
     console.log(fmt.ok(`Registered PostToolUse compress hook in ${paths.claudeSettings}`));
   } catch (e) {
     console.log(fmt.warn(`PostToolUse hook registration failed: ${(e as Error).message} — run cctx setup to retry`));
+  }
+  try {
+    registerPreToolHook(which());
+    console.log(fmt.ok(`Registered PreToolUse enforcement hook in ${paths.claudeSettings}`));
+    console.log(
+      fmt.info(
+        `Enforcement is ${fmt.bold(cfg.enforcement.mode)}: grep/rg calls are redirected to the search_code tool. ` +
+          `Lower it anytime with \`cctx config set enforcement.mode suggest\` (or off).`,
+      ),
+    );
+  } catch (e) {
+    console.log(fmt.warn(`PreToolUse hook registration failed: ${(e as Error).message} — run cctx setup to retry`));
+  }
+  try {
+    registerPromptHook(which());
+    console.log(fmt.ok(`Registered UserPromptSubmit intent hook in ${paths.claudeSettings}`));
+  } catch (e) {
+    console.log(fmt.warn(`UserPromptSubmit hook registration failed: ${(e as Error).message} — run cctx setup to retry`));
   }
 
   // Step 6: Register global instructions

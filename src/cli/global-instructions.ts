@@ -17,9 +17,22 @@ You have access to the \`cctx\` MCP server. These tools are MANDATORY, not optio
 
 ---
 
-### REQUIRED: Session start
+### REQUIRED: Finding code — use search_code, never grep/rg loops
 
-**Before your first response in any session**, call \`cctx\` → \`get_codebase_context\`. This replaces reading files one by one. Do not skip this even if you think you know the project.
+For ANY "where is X / what calls Y / how does Z work" question, call \`cctx\` → \`search_code\` FIRST.
+It returns ranked **verbatim** snippets with \`file:line\` anchors in one call — do NOT run \`grep\`/\`rg\`
+(directly or via Bash) or read whole files to locate code.
+
+- After \`search_code\`, \`Read\` only the specific \`file:line\` ranges it pointed you to.
+- For files longer than ~300 lines, always pass \`offset\`/\`limit\` to \`Read\`.
+- Note: in strict mode a PreToolUse hook denies grep/rg calls and hands you search results
+  in the deny message — use them instead of retrying.
+
+### Session start
+
+**Before your first response in any session**, call \`cctx\` → \`get_codebase_context\` — ideally
+with a \`query\` for your current topic rather than paging the full map. For detail on one file,
+call \`get_file_summary\`, not \`Read\`. Only \`Read\` when you need exact current code to make a change.
 
 ---
 
@@ -33,11 +46,12 @@ This is non-negotiable. A turn without \`record_turn\` is incomplete. Token savi
 
 ---
 
-### REQUIRED: Large tool output
+### Large tool output
 
-When any \`bash\`, \`read_file\`, or \`grep\` result exceeds ~100 lines, call \`cctx\` → \`compress_tool_result\` on the raw output before reasoning over it.
-
-**Note:** A PostToolUse hook automatically compresses outputs >30 lines before they reach you. You will see a \`[cctx: ...]\` header on compressed results. No manual action needed for those — only call \`compress_tool_result\` manually if the hook did not fire or the output is still too large.
+A PostToolUse hook automatically compresses outputs >30 lines before they reach you (you will see
+a \`[cctx: ...]\` header; \`⋮\` gap markers mean lines were deliberately omitted — re-run with a
+narrower target if you need them). Only call \`compress_tool_result\` manually if the hook did not
+fire and the output is still too large.
 
 ---
 
