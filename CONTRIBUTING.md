@@ -29,6 +29,7 @@ src/
 ├── store/       SQLite database
 ├── trim/        shortening of command output
 ├── summarizer/  optional memory: notes written by a local model
+├── memory/      optional memory: which notes are kept and shown
 ├── ollama/      optional memory: the model server
 └── utils/       config, paths, safe file writes
 test/            tests; they run the built files in a temporary home folder
