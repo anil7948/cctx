@@ -1,7 +1,7 @@
 {
   "name": "cctx-optimizer",
-  "version": "1.3.0",
-  "description": "Reduce Claude Code token usage by 70-90% with cross-session memory and four-layer optimization: semantic codebase indexing, PostToolUse tool compression, turn summarization, and session consolidation. MCP server powered by Ollama — zero API calls, runs entirely on your machine.",
+  "version": "2.0.0",
+  "description": "Fewer wasted tokens in Claude Code: trims noisy command output without losing errors, and answers code searches in one call. Runs locally, no model needed.",
   "license": "MIT",
   "author": "Anil Nayak",
   "repository": {
@@ -14,70 +14,51 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": "^22.16.0 || >=24.0.0"
   },
   "bin": {
-    "cctx": "dist/cli/index.js"
+    "cctx": "dist/cli.js"
   },
-  "main": "dist/cli/index.js",
+  "main": "dist/cli.js",
   "files": [
     "dist",
+    ".claude-plugin",
+    "hooks",
+    "skills",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "postinstall": "node dist/cli/postinstall.js 2>/dev/null || true",
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli/index.js",
-    "dev": "tsc -p tsconfig.json --watch",
-    "clean": "rm -rf dist",
+    "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "node dist/cli/index.js",
-    "prepublishOnly": "npm run clean && npm run build"
+    "test": "npm run build && node scripts/build.mjs --test && node --test \"test/*.test.mjs\"",
+    "prepare": "npm run build",
+    "prepack": "npm run typecheck"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.4",
-    "better-sqlite3": "^11.3.0",
-    "chalk": "^5.3.0",
-    "commander": "^12.1.0",
-    "ignore": "^5.3.2",
-    "ora": "^8.1.0",
-    "undici": "^6.20.0"
+  "optionalDependencies": {
+    "@vscode/ripgrep": "^1.18.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.11",
-    "@types/node": "^20.16.0",
-    "typescript": "^5.6.2"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@types/node": "^22.20.8",
+    "commander": "^14.0.3",
+    "esbuild": "^0.28.2",
+    "ignore": "^7.0.18",
+    "typescript": "^5.9.3"
   },
   "keywords": [
     "claude-code",
     "claude",
+    "claude-code-plugin",
     "mcp",
     "mcp-server",
     "token-optimization",
-    "context-compression",
-    "ollama",
-    "local-llm",
-    "cost-reduction",
     "context-window",
-    "token-savings",
-    "ai-tools",
-    "developer-tools",
-    "model-context-protocol",
-    "phi3",
-    "codebase-index",
-    "summarization",
-    "tool-compression",
-    "anthropic",
-    "context-optimizer",
-    "cross-session-memory",
-    "session-consolidation",
-    "gpu-acceleration",
-    "claude-optimization",
-    "reduce-tokens",
-    "project-knowledge",
-    "mcp-hooks",
-    "zero-configuration",
     "context-management",
-    "productivity"
+    "tool-output",
+    "code-search",
+    "hooks",
+    "developer-tools"
   ]
 }

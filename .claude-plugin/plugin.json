@@ -1,0 +1,27 @@
+{
+  "name": "cctx",
+  "displayName": "cctx",
+  "version": "2.0.0",
+  "description": "Trims noisy command output without losing errors, and answers code searches in one call. Runs locally.",
+  "author": {
+    "name": "Anil Nayak"
+  },
+  "homepage": "https://github.com/anil7948/cctx",
+  "repository": "https://github.com/anil7948/cctx",
+  "license": "MIT",
+  "keywords": [
+    "tokens",
+    "context",
+    "search",
+    "output"
+  ],
+  "mcpServers": {
+    "cctx": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/cli.js",
+        "mcp"
+      ]
+    }
+  }
+}

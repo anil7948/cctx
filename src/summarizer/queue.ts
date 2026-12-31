@@ -10,6 +10,11 @@ import type { KnowledgeEntry } from "../store/project-knowledge.js";
 import { extractProjectKnowledge } from "../memory/knowledge-extractor.js";
 import { consolidateSessionKnowledge } from "../memory/session-consolidator.js";
 import { buildCheckpoint } from "../memory/checkpoint-builder.js";
+import { getSession, markKnowledgeExtracted } from "../store/sessions.js";
+
+// Sentinel used to short-circuit project-knowledge extraction from inside the
+// try block without also skipping Step 3 (checkpoint building) below it.
+class SkipExtraction extends Error {}
 
 // ── Summarization queue ───────────────────────────────────────────────────────
 // One in-flight summarization per session, processed serially. Concurrency
@@ -74,14 +79,26 @@ export function queueSummarization(sessionId: string, cwd: string = process.cwd(
 export async function flushSession(sessionId: string, cwd: string = process.cwd()): Promise<void> {
   // Step 1: flush pending turn summarizations
   await queueSummarization(sessionId, cwd);
+  // The hook process exits after this function, so finish background work first.
+  await consolidationInFlight.get(sessionId);
 
   // Step 2: extract project-level knowledge from all session summaries (Feature 1)
+  //
+  // Gated on consolidationMinTurns *new* summaries since the last extraction —
+  // extractProjectKnowledge() feeds every summary in the session plus all
+  // existing project_knowledge into an LLM call (up to 90s), so re-running it
+  // on every single Stop would mean repeatedly re-processing the same
+  // summaries for no new information.
   try {
     const cfg = loadConfig(cwd);
-    if (!cfg.memory.enabled) return;
+    if (!cfg.memory.enabled) throw new SkipExtraction();
 
     const summaries = listSummaries(sessionId, cwd);
-    if (summaries.length === 0) return;
+    if (summaries.length === 0) throw new SkipExtraction();
+
+    const session = getSession(sessionId, cwd);
+    const lastCount = session?.last_knowledge_extract_summary_count ?? 0;
+    if (summaries.length - lastCount < cfg.memory.consolidationMinTurns) throw new SkipExtraction();
 
     const existing = listProjectKnowledge(cwd);
     const actions = await extractProjectKnowledge(
@@ -108,9 +125,13 @@ export async function flushSession(sessionId: string, cwd: string = process.cwd(
       upsertProjectKnowledge(toUpsert, cwd);
       pruneProjectKnowledge(cfg.memory.maxProjectKnowledge, cwd);
     }
+    markKnowledgeExtracted(sessionId, summaries.length, cwd);
   } catch (e) {
-    log.warn(`Project knowledge extraction failed: ${(e as Error).message}`);
-    // Non-fatal — flush itself succeeded (turn summarizations are done)
+    if (!(e instanceof SkipExtraction)) {
+      log.warn(`Project knowledge extraction failed: ${(e as Error).message}`);
+    }
+    // Non-fatal either way — turn summarizations are already done; fall
+    // through to Step 3 so checkpoints still get built.
   }
 
   // Step 3: build session checkpoint from session_knowledge + last summary

@@ -20,7 +20,7 @@ export function listProjectKnowledge(cwd: string = process.cwd()): KnowledgeRow[
   const db = getDb(cwd);
   return db
     .prepare(`SELECT * FROM project_knowledge ORDER BY importance DESC, updated_at DESC`)
-    .all() as KnowledgeRow[];
+    .all() as unknown as KnowledgeRow[];
 }
 
 export function upsertProjectKnowledge(entries: KnowledgeEntry[], cwd: string = process.cwd()): void {

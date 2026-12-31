@@ -24,7 +24,7 @@ export function listSessionKnowledge(sessionId: string, cwd: string = process.cw
   const db = getDb(cwd);
   return db
     .prepare(`SELECT * FROM session_knowledge WHERE session_id = ? ORDER BY updated_at ASC`)
-    .all(sessionId) as SessionKnowledgeRow[];
+    .all(sessionId) as unknown as SessionKnowledgeRow[];
 }
 
 export function countSessionKnowledge(sessionId: string, cwd: string = process.cwd()): number {

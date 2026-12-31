@@ -1,0 +1,26 @@
+// Internals exposed to the tests.
+export * from "../src/trim/command.js";
+export * from "../src/trim/transforms.js";
+export * from "../src/trim/trim.js";
+export * from "../src/hook/post-tool.js";
+export * from "../src/hook/pre-tool.js";
+export * from "../src/hook/memory.js";
+export * from "../src/utils/config.js";
+export * from "../src/utils/paths.js";
+export * from "../src/utils/safe-file.js";
+export * from "../src/claude/integration.js";
+export * from "../src/claude/instructions.js";
+export * from "../src/index/refresh.js";
+export * from "../src/index/files.js";
+export * from "../src/index/symbols.js";
+export * from "../src/search/search.js";
+export * from "../src/store/db.js";
+export * from "../src/claude/upgrade.js";
+export * from "../src/ollama/manager.js";
+export * from "../src/store/sessions.js";
+export * from "../src/store/turns.js";
+export * from "../src/search/changes.js";
+export * from "../src/hook/reading.js";
+export * from "../src/search/bundle.js";
+export { callTool } from "../src/mcp/server.js";
+export * from "../src/hook/handover.js";

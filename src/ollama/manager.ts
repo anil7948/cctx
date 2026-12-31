@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, openSync, unlinkSync } from "node:fs";
-import { paths, ensureCctxDirs } from "../utils/paths.js";
+import { join } from "node:path";
+import { paths, ensureCctxDirs, ensureDir } from "../utils/paths.js";
 import { OllamaClient, clientFromConfig } from "./client.js";
 import { loadConfig } from "../utils/config.js";
 import { log } from "../utils/logger.js";
+import { installedOllama } from "./installer.js";
 import { CctxError } from "../utils/errors.js";
 
 export interface DaemonStatus {
@@ -50,19 +52,34 @@ function clearPid(): void {
   }
 }
 
-function isAlive(pid: number): boolean {
+/** The command line a process was started with, or "" if there is none or it cannot be read. */
+function commandLine(pid: number): string {
   try {
-    process.kill(pid, 0);
-    return true;
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ");
+    const [program, args] =
+      process.platform === "win32"
+        ? ["powershell.exe", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`]]
+        : ["ps", ["-ww", "-o", "args=", "-p", String(pid)]] as const;
+    return execFileSync(program, [...args], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] });
   } catch {
-    return false;
+    return "";
   }
+}
+
+/**
+ * Whether this process is the server cctx started. The system gives the
+ * number in an old pid file to other programs, so being alive proves nothing.
+ */
+function isOurs(pid: number): boolean {
+  const plain = (s: string): string => (process.platform === "win32" ? s.replaceAll('"', "").toLowerCase() : s).trim();
+  const running = plain(commandLine(pid));
+  return [loadConfig().ollama.binaryPath, paths.ollamaBinary, join(paths.bin, "bin", "ollama")].some((b) => running === plain(`${b} serve`));
 }
 
 export async function daemonStatus(): Promise<DaemonStatus> {
   const cfg = loadConfig();
   const pid = readPid();
-  const running = pid !== null && isAlive(pid);
+  const running = pid !== null && isOurs(pid);
   const client = clientFromConfig(cfg.ollama.port);
   const reachable = await client.ping();
   return {
@@ -89,19 +106,15 @@ export async function startDaemon(): Promise<DaemonStatus> {
   }
 
   const existing = readPid();
-  if (existing && isAlive(existing)) {
+  if (existing && isOurs(existing)) {
     return daemonStatus();
   }
   clearPid();
 
-  if (!existsSync(cfg.ollama.binaryPath)) {
-    throw new CctxError(
-      "OLLAMA_NOT_INSTALLED",
-      `Ollama binary not found at ${cfg.ollama.binaryPath}. Run 'cctx setup' first.`,
-    );
-  }
+  const binary = existsSync(cfg.ollama.binaryPath) ? cfg.ollama.binaryPath : installedOllama();
+  if (!binary) throw new CctxError("OLLAMA_NOT_INSTALLED", "Ollama is not installed. Run `cctx memory enable`.");
 
-  ensureCctxDirs();
+  ensureDir(paths.ollamaModels);
   const logFd = openSync(paths.daemonLog, "a");
 
   const env = {
@@ -110,7 +123,7 @@ export async function startDaemon(): Promise<DaemonStatus> {
     OLLAMA_MODELS: paths.ollamaModels,
   };
 
-  const child = spawn(cfg.ollama.binaryPath, ["serve"], {
+  const child = spawn(binary, ["serve"], {
     detached: true,
     stdio: ["ignore", logFd, logFd],
     env,
@@ -132,34 +145,24 @@ export async function startDaemon(): Promise<DaemonStatus> {
   return daemonStatus();
 }
 
-export async function stopDaemon(): Promise<void> {
-  const cfg = loadConfig();
-  if (cfg.ollama.managedByUser) {
-    log.info("Ollama is user-managed; not stopping");
-    return;
-  }
+/** Stop the server cctx started, if it still runs. Returns whether there was one. */
+export async function stopDaemon(): Promise<boolean> {
   const pid = readPid();
-  if (!pid) return;
-  try {
-    process.kill(pid, "SIGTERM");
-    // Give it up to 5 seconds to exit cleanly.
-    for (let i = 0; i < 10; i++) {
-      if (!isAlive(pid)) break;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-    // Re-read PID file before SIGKILL: if the process was restarted between
-    // SIGTERM and now, we'd be killing the wrong (recycled) PID.
-    if (isAlive(pid) && readPid() === pid) {
-      process.kill(pid, "SIGKILL");
-    }
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code !== "ESRCH") {
-      // ESRCH = "no such process" — the daemon already exited, which is fine.
-      log.warn("Error stopping daemon", e);
+  if (!pid) return false;
+  const ours = isOurs(pid);
+  if (ours) {
+    try {
+      process.kill(pid, "SIGTERM");
+      // Give it up to 5 seconds to exit cleanly.
+      for (let i = 0; i < 20 && isOurs(pid); i++) await new Promise((r) => setTimeout(r, 250));
+      if (isOurs(pid)) process.kill(pid, "SIGKILL");
+    } catch (e) {
+      // ESRCH: it exited in the meantime.
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") log.warn("Error stopping daemon", e);
     }
   }
   clearPid();
+  return ours;
 }
 
 export async function ensureDaemon(): Promise<OllamaClient> {

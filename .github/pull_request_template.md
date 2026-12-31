@@ -8,9 +8,9 @@ The motivation — what problem it solves or what it improves.
 
 ## Testing
 
-- [ ] `npm run build` passes
 - [ ] `npm run typecheck` passes
-- [ ] `cctx doctor` passes (if you have an Ollama setup)
+- [ ] `npm test` passes
+- [ ] Effect on a whole session's input tokens, if it changes answers, trimming or hooks
 - [ ] Manual test of affected commands
 
 ## Notes for reviewer

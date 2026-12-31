@@ -25,7 +25,7 @@ paste output here
 - OS: [e.g. macOS 15, Ubuntu 24.04, Windows WSL2]
 - Node version: `node --version`
 - cctx version: `cctx --version`
-- Model: [e.g. phi3.5, gemma3:7b]
+- Installed from: npm, plugin or a clone
 
 **Additional context**
-Relevant lines from `~/.cctx/daemon.log` or any error output.
+Any error output.

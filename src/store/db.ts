@@ -1,260 +1,261 @@
-import Database from "better-sqlite3";
-import type { Database as SqliteDb } from "better-sqlite3";
-import { projectDbPath, ensureProjectDirs } from "../utils/paths.js";
+import { chmodSync, existsSync, linkSync, renameSync, rmSync } from "node:fs";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { ensureProjectDirs, legacyDbPath, projectDbPath } from "../utils/paths.js";
+import { log } from "../utils/logger.js";
+import { CctxError } from "../utils/errors.js";
+import { loadSqlite, runtimeProblem } from "./sqlite.js";
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS schema_version (
-  version INTEGER PRIMARY KEY
-);
-
+/** Tables holding user data. Kept across upgrades. */
+const DATA_SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY,
-  project_path TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  last_active INTEGER NOT NULL,
-  model_used TEXT
+  id TEXT PRIMARY KEY, project_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+  last_active INTEGER NOT NULL, model_used TEXT,
+  last_knowledge_extract_summary_count INTEGER NOT NULL DEFAULT 0
 );
-
 CREATE TABLE IF NOT EXISTS turns (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL,
-  turn_index INTEGER NOT NULL,
-  prompt TEXT NOT NULL,
-  response TEXT NOT NULL,
-  raw_tokens_est INTEGER NOT NULL,
-  summarized INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL,
+  prompt TEXT NOT NULL, response TEXT NOT NULL, raw_tokens_est INTEGER NOT NULL,
+  summarized INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
   FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
-
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, turn_index);
-CREATE INDEX IF NOT EXISTS idx_turns_pending ON turns(session_id, summarized);
-
 CREATE TABLE IF NOT EXISTS summaries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL,
-  turn_id INTEGER NOT NULL UNIQUE,
-  summary_json TEXT NOT NULL,
-  compressed_tokens_est INTEGER NOT NULL,
-  summarized_at INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_id INTEGER NOT NULL UNIQUE,
+  summary_json TEXT NOT NULL, compressed_tokens_est INTEGER NOT NULL, summarized_at INTEGER NOT NULL,
   FOREIGN KEY (turn_id) REFERENCES turns(id)
 );
-
 CREATE INDEX IF NOT EXISTS idx_summaries_session ON summaries(session_id);
-
-CREATE TABLE IF NOT EXISTS file_index (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_path TEXT NOT NULL,
-  file_path TEXT NOT NULL,
-  file_mtime INTEGER NOT NULL,
-  file_size INTEGER NOT NULL,
-  summary_json TEXT NOT NULL,
-  indexed_at INTEGER NOT NULL,
-  UNIQUE(project_path, file_path)
-);
-
-CREATE INDEX IF NOT EXISTS idx_file_index_project ON file_index(project_path);
-
-CREATE TABLE IF NOT EXISTS index_runs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  project_path TEXT NOT NULL,
-  files_indexed INTEGER NOT NULL,
-  files_skipped INTEGER NOT NULL,
-  duration_ms INTEGER NOT NULL,
-  ran_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tool_compressions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL,
-  tool_type TEXT NOT NULL,
-  raw_tokens_est INTEGER NOT NULL,
-  compressed_tokens_est INTEGER NOT NULL,
-  strategy TEXT NOT NULL,
-  compressed_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_tool_comp_session ON tool_compressions(session_id);
-
-CREATE TABLE IF NOT EXISTS session_stats (
-  session_id TEXT PRIMARY KEY,
-  raw_tokens_total INTEGER NOT NULL DEFAULT 0,
-  compressed_tokens_total INTEGER NOT NULL DEFAULT 0,
-  layer1_savings INTEGER NOT NULL DEFAULT 0,
-  layer2_savings INTEGER NOT NULL DEFAULT 0,
-  layer3_savings INTEGER NOT NULL DEFAULT 0
-);
-
 CREATE TABLE IF NOT EXISTS project_knowledge (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  key            TEXT NOT NULL UNIQUE,
-  fact           TEXT NOT NULL,
-  category       TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
-  source_session TEXT NOT NULL,
-  created_at     INTEGER NOT NULL,
-  updated_at     INTEGER NOT NULL,
-  importance     INTEGER NOT NULL DEFAULT 3
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, fact TEXT NOT NULL,
+  category TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
+  source_session TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  importance INTEGER NOT NULL DEFAULT 3
 );
-
-CREATE INDEX IF NOT EXISTS idx_project_knowledge_importance
-  ON project_knowledge(importance DESC, updated_at DESC);
-
 CREATE TABLE IF NOT EXISTS session_knowledge (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id      TEXT NOT NULL,
-  key             TEXT NOT NULL,
-  fact            TEXT NOT NULL,
-  category        TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
-  created_at      INTEGER NOT NULL,
-  updated_at      INTEGER NOT NULL,
-  source_turn_ids TEXT NOT NULL DEFAULT '[]',
-  UNIQUE(session_id, key),
-  FOREIGN KEY (session_id) REFERENCES sessions(id)
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, key TEXT NOT NULL, fact TEXT NOT NULL,
+  category TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, source_turn_ids TEXT NOT NULL DEFAULT '[]',
+  UNIQUE(session_id, key), FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_session_knowledge_session
-  ON session_knowledge(session_id);
-
 CREATE TABLE IF NOT EXISTS session_checkpoints (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id   TEXT NOT NULL,
-  project_path TEXT NOT NULL,
-  notes_md     TEXT NOT NULL,
-  created_at   INTEGER NOT NULL,
-  FOREIGN KEY (session_id) REFERENCES sessions(id)
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, project_path TEXT NOT NULL,
+  notes_md TEXT NOT NULL, created_at INTEGER NOT NULL, FOREIGN KEY (session_id) REFERENCES sessions(id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_checkpoints_project
-  ON session_checkpoints(project_path, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON session_checkpoints(project_path, created_at DESC);
 `;
 
-const CURRENT_VERSION = 4;
+/** Tables derived from the working tree. Dropped and rebuilt when their shape changes. */
+const INDEX_SCHEMA = `
+CREATE TABLE files (
+  path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
+  symbols_json TEXT NOT NULL, imports_json TEXT NOT NULL
+);
+CREATE TABLE chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, name TEXT NOT NULL,
+  start_line INTEGER NOT NULL, end_line INTEGER NOT NULL
+);
+CREATE INDEX idx_chunks_path ON chunks(path, start_line);
+CREATE TABLE symbols (name TEXT NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, end_line INTEGER NOT NULL);
+CREATE INDEX idx_symbols_name ON symbols(name);
+CREATE INDEX idx_symbols_path ON symbols(path);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+  name, path, content, content='', contentless_delete=1, tokenize="porter unicode61 tokenchars '_$'"
+);
+`;
 
-const connections = new Map<string, SqliteDb>();
+const OBSOLETE = [
+  "file_index_fts", "code_chunks_fts", "file_index", "code_chunks", "index_runs", "session_stats",
+  "session_intents", "avoided_events", "pretool_denials", "tool_compressions",
+  "chunks_fts", "chunks", "files", "symbols",
+];
 
-export function getDb(cwd: string = process.cwd()): SqliteDb {
-  ensureProjectDirs(cwd);
+const CURRENT_VERSION = 12;
+
+export class Db {
+  private depth = 0;
+  constructor(private readonly raw: DatabaseSync) {}
+
+  prepare(sql: string): StatementSync {
+    return this.raw.prepare(sql);
+  }
+  exec(sql: string): void {
+    this.raw.exec(sql);
+  }
+  close(): void {
+    this.raw.close();
+  }
+  /** Run fn under the write lock. Nested calls join the outer transaction. */
+  transaction<T>(fn: () => T): () => T {
+    return () => {
+      if (this.depth > 0) return fn();
+      this.raw.exec("BEGIN IMMEDIATE");
+      this.depth++;
+      try {
+        const out = fn();
+        this.raw.exec("COMMIT");
+        return out;
+      } catch (e) {
+        this.raw.exec("ROLLBACK");
+        throw e;
+      } finally {
+        this.depth--;
+      }
+    };
+  }
+}
+
+/** Copy a 1.x database to the new location. The old file is only read. */
+function importLegacy(cwd: string, target: string): void {
+  const legacy = legacyDbPath(cwd);
+  if (!existsSync(legacy)) return;
+  const tmp = `${target}.import-${process.pid}`;
+  try {
+    const { DatabaseSync } = loadSqlite();
+    const src = new DatabaseSync(legacy, { readOnly: true });
+    try {
+      src.prepare("VACUUM INTO ?").run(tmp);
+    } finally {
+      src.close();
+    }
+    const copy = new DatabaseSync(tmp);
+    copy.close();
+    linkIfAbsent(tmp, target);
+  } catch (e) {
+    log.warn(`could not import ${legacy}; starting with an empty database`, e);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** Publish a finished file atomically; an existing target always wins. */
+function linkIfAbsent(from: string, to: string): void {
+  try {
+    linkSync(from, to);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+    if (!existsSync(to)) renameSync(from, to);
+  }
+}
+
+function resetIndex(db: Db): void {
+  for (const t of OBSOLETE) db.exec(`DROP TABLE IF EXISTS ${t}`);
+  db.exec(INDEX_SCHEMA);
+}
+
+function migrate(db: Db): void {
+  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)");
+  const row = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number | null };
+  if ((row.v ?? 0) >= CURRENT_VERSION) return;
+  db.transaction(() => {
+    // Another process may have finished while we waited for the lock.
+    const now = db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number | null };
+    if ((now.v ?? 0) >= CURRENT_VERSION) return;
+    db.exec(DATA_SCHEMA);
+    const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "last_knowledge_extract_summary_count")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN last_knowledge_extract_summary_count INTEGER NOT NULL DEFAULT 0");
+    }
+    resetIndex(db);
+    db.exec("DELETE FROM schema_version");
+    db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(CURRENT_VERSION);
+  })();
+}
+
+/** Switching to WAL can fail at once with "locked", ignoring busy_timeout, so retry. */
+function enableWal(db: Db): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (e) {
+      if (attempt >= 100 || !/locked|busy/i.test((e as Error).message)) throw e;
+      Atomics.wait(pause, 0, 0, 20 + Math.random() * 30);
+    }
+  }
+}
+
+const connections = new Map<string, Db>();
+
+function open(path: string): Db {
+  const { DatabaseSync } = loadSqlite();
+  const db = new Db(new DatabaseSync(path));
+  try {
+    db.exec("PRAGMA busy_timeout = 10000");
+    enableWal(db);
+    db.exec("PRAGMA synchronous = NORMAL");
+    db.exec("PRAGMA foreign_keys = ON");
+    migrate(db);
+  } catch (e) {
+    db.close();
+    throw e;
+  }
+  return db;
+}
+
+export function getDb(cwd: string = process.cwd()): Db {
   const path = projectDbPath(cwd);
   const cached = connections.get(path);
   if (cached) return cached;
-
-  const db = new Database(path);
-  db.pragma("journal_mode = WAL");
-  db.pragma("synchronous = NORMAL");
-  db.pragma("foreign_keys = ON");
-  db.exec(SCHEMA);
-
-  const versionRow = db.prepare("SELECT version FROM schema_version LIMIT 1").get() as { version: number } | undefined;
-  if (!versionRow) {
-    db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(CURRENT_VERSION);
-  } else if (versionRow.version < CURRENT_VERSION) {
-    db.transaction(() => {
-      if (versionRow.version < 2) {
-        // Migration v1 → v2: add project_knowledge and session_knowledge tables.
-        // IF NOT EXISTS guards make this safe even if SCHEMA already ran on a fresh DB.
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS project_knowledge (
-            id             INTEGER PRIMARY KEY AUTOINCREMENT,
-            key            TEXT NOT NULL UNIQUE,
-            fact           TEXT NOT NULL,
-            category       TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
-            source_session TEXT NOT NULL,
-            created_at     INTEGER NOT NULL,
-            updated_at     INTEGER NOT NULL,
-            importance     INTEGER NOT NULL DEFAULT 3
-          );
-          CREATE INDEX IF NOT EXISTS idx_project_knowledge_importance
-            ON project_knowledge(importance DESC, updated_at DESC);
-          CREATE TABLE IF NOT EXISTS session_knowledge (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id      TEXT NOT NULL,
-            key             TEXT NOT NULL,
-            fact            TEXT NOT NULL,
-            category        TEXT NOT NULL CHECK(category IN ('decision','pattern','bug','open_question','context')),
-            created_at      INTEGER NOT NULL,
-            updated_at      INTEGER NOT NULL,
-            source_turn_ids TEXT NOT NULL DEFAULT '[]',
-            UNIQUE(session_id, key),
-            FOREIGN KEY (session_id) REFERENCES sessions(id)
-          );
-          CREATE INDEX IF NOT EXISTS idx_session_knowledge_session
-            ON session_knowledge(session_id);
-        `);
-        db.prepare("UPDATE schema_version SET version = 2").run();
-      }
-      if (versionRow.version < 3) {
-        // Migration v2 → v3: invalidate all existing file_index rows.
-        //
-        // Prior versions of the indexer asked a small local LLM to extract
-        // exports/imports/side_effects from each file. The model frequently
-        // hallucinated entries (imports listed as exports, internal helpers
-        // listed as exports). Those wrong summaries were then served via
-        // the Read compressor's cache-hit path, so Claude would see invented
-        // file APIs and route edits incorrectly.
-        //
-        // v3 ships with a deterministic structural extractor. To stop
-        // serving stale hallucinated rows we wipe file_index on upgrade —
-        // the next `cctx index run` will repopulate with correct data.
-        // Truncating is safe: the table is a derived cache, not source of
-        // truth.
-        db.exec("DELETE FROM file_index;");
-        db.prepare("UPDATE schema_version SET version = 3").run();
-      }
-      if (versionRow.version < 4) {
-        // Migration v3 → v4: add session_checkpoints table and FTS5 index on file_index.
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS session_checkpoints (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id   TEXT NOT NULL,
-            project_path TEXT NOT NULL,
-            notes_md     TEXT NOT NULL,
-            created_at   INTEGER NOT NULL,
-            FOREIGN KEY (session_id) REFERENCES sessions(id)
-          );
-          CREATE INDEX IF NOT EXISTS idx_checkpoints_project
-            ON session_checkpoints(project_path, created_at DESC);
-        `);
-        // FTS5 content table referencing file_index rows.
-        // We use a content table (not a shadow table) so we control inserts/deletes.
-        // On migration, populate from whatever rows are currently in file_index.
-        db.exec(`
-          CREATE VIRTUAL TABLE IF NOT EXISTS file_index_fts USING fts5(
-            file_path UNINDEXED,
-            purpose,
-            exports,
-            notes,
-            content='',
-            tokenize='unicode61'
-          );
-        `);
-        // Populate FTS from any existing file_index rows (may be empty after v3 truncation)
-        const existing = db.prepare("SELECT id, file_path, summary_json FROM file_index").all() as Array<{id: number; file_path: string; summary_json: string}>;
-        const ftsInsert = db.prepare("INSERT INTO file_index_fts(rowid, file_path, purpose, exports, notes) VALUES (?, ?, ?, ?, ?)");
-        const populateFts = db.transaction(() => {
-          for (const row of existing) {
-            try {
-              const s = JSON.parse(row.summary_json) as { purpose?: string; exports?: string[]; notes?: string };
-              ftsInsert.run(row.id, row.file_path, s.purpose ?? "", Array.isArray(s.exports) ? s.exports.join(" ") : "", s.notes ?? "");
-            } catch { /* skip malformed rows */ }
-          }
-        });
-        populateFts();
-        db.prepare("UPDATE schema_version SET version = 4").run();
-      }
-    })();
+  const problem = runtimeProblem();
+  if (problem) throw new CctxError("RUNTIME_UNSUPPORTED", problem);
+  ensureProjectDirs(cwd);
+  if (!existsSync(path)) importLegacy(cwd, path);
+  const db = open(path);
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // Not supported on every filesystem.
   }
-
   connections.set(path, db);
   return db;
 }
 
-export function closeAll(): void {
-  for (const db of connections.values()) {
+/** SQLITE_CORRUPT and SQLITE_NOTADB, including their extended codes. */
+function isDamage(e: unknown): boolean {
+  const code = (e as { errcode?: unknown } | null)?.errcode;
+  return typeof code === "number" && [11, 26].includes(code & 0xff);
+}
+
+/**
+ * Make a damaged database usable. The index is only a copy of the working
+ * tree, so rebuild that part first, which keeps the user's notes. If the file
+ * itself is damaged, set it aside, never delete it, and start a new one.
+ */
+function repair(path: string): void {
+  connections.get(path)?.close();
+  connections.delete(path);
+  try {
+    const db = open(path);
     try {
+      db.transaction(() => resetIndex(db))();
+      const check = db.prepare("PRAGMA quick_check(1)").get() as { quick_check?: string } | undefined;
+      if (check?.quick_check === "ok") return;
+    } finally {
       db.close();
-    } catch {
-      // ignore
     }
+  } catch (e) {
+    if (!isDamage(e)) throw e;
   }
+  for (const end of ["", "-wal", "-shm"]) {
+    rmSync(`${path}.damaged${end}`, { force: true });
+    if (existsSync(path + end)) renameSync(path + end, `${path}.damaged${end}`);
+  }
+  log.warn(`the index was damaged and has been rebuilt; the old file is ${path}.damaged`);
+}
+
+/** Run fn; if the project's database turns out to be damaged, repair it and run fn once more. */
+export async function withRepair<T>(fn: () => T | Promise<T>, cwd: string = process.cwd()): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (!isDamage(e)) throw e;
+    repair(projectDbPath(cwd));
+    return await fn();
+  }
+}
+
+export function closeAll(): void {
+  for (const db of connections.values()) db.close();
   connections.clear();
 }

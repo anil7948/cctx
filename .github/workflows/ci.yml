@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ["22.16.0", "22", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # The package as users get it.
+      - run: npm pack
+      - run: npm install -g ./cctx-optimizer-*.tgz
+        shell: bash
+      - run: cctx setup && cctx doctor && cctx search loadConfig && cctx uninstall --yes
+        shell: bash
+
+  unsupported-node:
+    strategy:
+      matrix:
+        node: ["20", "22.13.0"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Setup refuses and changes nothing
+        run: |
+          if node dist/cli.js setup 2>err.txt; then echo "setup should have failed"; exit 1; fi
+          grep "Nothing was changed" err.txt
+          test ! -e ~/.claude/settings.json

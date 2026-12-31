@@ -1,328 +1,184 @@
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { paths, projectConfigPath, ensureCctxDirs, ensureProjectDirs } from "./paths.js";
+import { existsSync, readFileSync } from "node:fs";
+import { CctxError } from "./errors.js";
+import { paths, projectConfigPath } from "./paths.js";
+import { readJsonObject, writeFileAtomic, type JsonObject } from "./safe-file.js";
 
-export const CONFIG_SCHEMA_VERSION = 3;
+export const CONFIG_SCHEMA_VERSION = 5;
+
+export type TrimMode = "on" | "observe" | "off";
 
 export interface CctxConfig {
-  /** Schema version of the persisted config. Bumped when defaults change in a
-   *  way that requires migrating existing user configs. See migrateConfig() for
-   *  the per-version migration steps. */
   version: number;
-  ollama: {
-    binaryPath: string;
-    port: number;
-    managedByUser: boolean;
+  trimming: {
+    /** on: trim. observe: only log what would be trimmed. off: do nothing. */
+    mode: TrimMode;
+    /** Drop noise lines from logs, saving the original to a file Claude can open. */
+    recoverable: boolean;
+    /** Trim results of MCP tools (JSON whitespace only). */
+    mcp: boolean;
+    /** Logs shorter than this many lines are never shortened. */
+    logMinLines: number;
+    /** Saved originals are deleted after this many days. */
+    keepOriginalsDays: number;
   };
-  model: {
-    active: string;
-    installed: string[];
-  };
-  context: {
-    verbatimTurnsWindow: "auto" | number;
-    maxSummaryTokens: number;
-    summarizationPrompt: "default" | string;
-    /** Estimated maximum context tokens for the Claude model in use.
-     *  Used to calculate utilization % in get_optimized_context.
-     *  Default: 180000 (Claude Sonnet 4.x / Opus 4.x context window) */
-    maxTokens: number;
-    /** Warn when estimated context utilization exceeds this fraction (0–1).
-     *  Default: 0.75 (warn at 75% full) */
-    compactWarningThreshold: number;
+  search: {
+    enabled: boolean;
+    /** Default token budget of one search_code result. */
+    maxResultTokens: number;
+    /** Path to a ripgrep binary. Empty = bundled one, then `rg` on PATH. */
+    ripgrepPath: string;
   };
   codebaseIndex: {
-    enabled: boolean;
-    extensions: string[];
     excludeDirs: string[];
     maxFileSizeKb: number;
-    watchOnDaemon: boolean;
-    indexingPrompt: "default" | string;
   };
-  toolCompression: {
+  enforcement: {
+    /** guide: tell Claude to use cctx. strict: also send back the first diff, search and long read of a session. */
+    mode: "off" | "guide" | "strict";
+  };
+  handover: {
+    /** List recent conversations when a new one starts, so Claude can look one up. */
     enabled: boolean;
-    alwaysRaw: string[];
-    bashMaxOutputLines: number;
-    grepMaxMatches: number;
-    fileMinLinesForLLMSummary: number;
-    compressionPrompt: "default" | string;
-  };
-  claudeCode: {
-    mcpRegistered: boolean;
-    slashCommandInstalled: boolean;
-  };
-  hardware: {
-    /** Number of GPU layers for all Ollama inference calls.
-     *  -1 = all available GPU layers (Metal on macOS, CUDA/ROCm on Linux — auto-detected by Ollama).
-     *   0 = force CPU only (useful on headless servers without GPU).
-     *  Ollama auto-detects GPU when this option is omitted; -1 makes it explicit. */
-    numGpu: number;
-    /** Number of files to process in parallel during `cctx index run`.
-     *  Higher values speed up indexing on GPU at the cost of more memory.
-     *  Default: 4 */
-    indexingConcurrency: number;
+    /** Tell the user once when a conversation passes this many tokens. 0 = never. */
+    suggestAtTokens: number;
   };
   memory: {
-    /** Master kill switch for cross-session memory and session consolidation.
-     *  Set to false to disable all LLM extraction calls beyond turn summarization. */
+    /** Opt-in: summarize finished turns with a local model, recall at session start. */
     enabled: boolean;
-    /** Maximum project_knowledge entries to keep across sessions (LRU prune). Default: 20 */
     maxProjectKnowledge: number;
-    /** Hard cap on session_knowledge rows per session. ADDs beyond this are skipped. Default: 30 */
     maxSessionKnowledge: number;
-    /** Skip session consolidation until the session has at least N summarized turns. Default: 2 */
     consolidationMinTurns: number;
   };
+  ollama: { binaryPath: string; port: number; managedByUser: boolean };
+  model: { active: string };
+  hardware: { numGpu: number };
 }
 
 export const DEFAULT_CONFIG: CctxConfig = {
   version: CONFIG_SCHEMA_VERSION,
-  ollama: {
-    binaryPath: paths.ollamaBinary,
-    port: 11435,
-    managedByUser: false,
-  },
-  model: {
-    active: "phi3.5",
-    installed: [],
-  },
-  context: {
-    verbatimTurnsWindow: 1,
-    maxSummaryTokens: 2000,
-    summarizationPrompt: "default",
-    maxTokens: 180000,
-    compactWarningThreshold: 0.75,
-  },
+  trimming: { mode: "on", recoverable: true, mcp: true, logMinLines: 60, keepOriginalsDays: 7 },
+  search: { enabled: true, maxResultTokens: 3500, ripgrepPath: "" },
   codebaseIndex: {
-    enabled: true,
-    extensions: [
-      // Web / JS ecosystem
-      ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte",
-      // Styles / markup
-      ".css", ".scss", ".sass", ".less", ".html", ".htm",
-      // Backend languages
-      ".py", ".go", ".rs", ".java", ".kt", ".kts", ".rb", ".php",
-      ".cs", ".fs", ".fsx", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
-      ".swift", ".m", ".mm",
-      // Shell / config / infra
-      ".sh", ".bash", ".zsh", ".fish",
-      ".yaml", ".yml", ".toml", ".json", ".jsonc", ".env",
-      ".tf", ".hcl",
-      // Docs
-      ".md", ".mdx", ".rst", ".txt",
+    excludeDirs: [
+      ".git", "node_modules", "vendor", ".yarn", ".npm", ".pnpm-store",
+      ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+      "dist", "build", "out", ".next", "target", "coverage", ".terraform",
+      "DerivedData", "Pods", ".gradle", ".idea", ".cctx",
     ],
-    excludeDirs: ["node_modules", ".git", "dist", "build", "__pycache__", ".next", ".cctx", "coverage", "target"],
-    maxFileSizeKb: 200,
-    watchOnDaemon: false,
-    indexingPrompt: "default",
+    maxFileSizeKb: 400,
   },
-  toolCompression: {
-    enabled: true,
-    alwaysRaw: [
-      "*.test.ts", "*.test.js", "*.spec.ts", "*.spec.js",
-      // Schema/structured-data files: corruption of column or index names
-      // here is high-impact and hard to spot. Always serve raw.
-      "*.sql", "*.prisma", "*.graphql", "*.proto",
-    ],
-    bashMaxOutputLines: 120,
-    grepMaxMatches: 50,
-    fileMinLinesForLLMSummary: 50,
-    compressionPrompt: "default",
-  },
-  claudeCode: {
-    mcpRegistered: false,
-    slashCommandInstalled: false,
-  },
-  hardware: {
-    numGpu: -1,
-    indexingConcurrency: 4,
-  },
-  memory: {
-    enabled: true,
-    maxProjectKnowledge: 20,
-    maxSessionKnowledge: 30,
-    consolidationMinTurns: 2,
-  },
+  enforcement: { mode: "strict" },
+  handover: { enabled: true, suggestAtTokens: 100_000 },
+  memory: { enabled: false, maxProjectKnowledge: 20, maxSessionKnowledge: 30, consolidationMinTurns: 2 },
+  ollama: { binaryPath: paths.ollamaBinary, port: 11435, managedByUser: false },
+  model: { active: "phi3.5" },
+  hardware: { numGpu: -1 },
 };
 
-function deepMerge<T>(base: T, override: Partial<T>): T {
-  if (typeof base !== "object" || base === null) return (override as T) ?? base;
-  if (Array.isArray(base)) return (override as T) ?? base;
-  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  for (const [key, value] of Object.entries(override ?? {})) {
-    const baseVal = (base as Record<string, unknown>)[key];
-    if (value !== undefined && typeof value === "object" && !Array.isArray(value) && value !== null && typeof baseVal === "object" && baseVal !== null) {
-      out[key] = deepMerge(baseVal, value as Record<string, unknown>);
-    } else if (value !== undefined) {
-      out[key] = value;
-    }
+const ENUMS: Record<string, string[]> = {
+  "trimming.mode": ["on", "observe", "off"],
+  "enforcement.mode": ["off", "guide", "strict"],
+};
+
+function isObject(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Merge known keys whose type matches the default; ignore everything else. */
+function mergeKnown<T>(base: T, override: unknown, prefix = ""): T {
+  if (!isObject(override) || !isObject(base)) return base;
+  const out: JsonObject = { ...base };
+  for (const [key, def] of Object.entries(base)) {
+    const val = override[key];
+    if (val === undefined) continue;
+    const path = prefix + key;
+    if (isObject(def)) out[key] = mergeKnown(def, val, `${path}.`);
+    else if (ENUMS[path]) out[key] = ENUMS[path].includes(val as string) ? val : def;
+    else if (Array.isArray(def)) out[key] = Array.isArray(val) ? val : def;
+    else if (typeof val === typeof def) out[key] = val;
   }
   return out as T;
 }
 
 /**
- * Migrate a persisted user config from an older schema version to the current one.
- *
- * Runs automatically on every loadConfig() call when paths.globalConfig.version < CONFIG_SCHEMA_VERSION.
- * Each migration step is idempotent and additive: we replace values the old release
- * shipped as defaults (which are now known to be wrong/too aggressive) and merge in
- * new entries the user can't reasonably know to add (e.g. .sql in alwaysRaw).
- *
- * IMPORTANT: only overwrite a field when it still matches the old default. If the
- * user has tuned it deliberately, leave it alone. The whole point of this function
- * is to fix users who never touched their config; we must not stomp users who did.
- *
- * Returns the migrated config plus a `changed` flag so the caller can persist it.
+ * Translate a cctx 1.x config. 1.x setup wrote every default to disk, so a
+ * stored `memory.enabled: true` does not show that the user chose it; memory
+ * is opt-in from v2. An explicit `false` for output compression is honoured.
  */
-function migrateConfig(persisted: Record<string, unknown>): { migrated: Record<string, unknown>; changed: boolean } {
-  const fromVersion = typeof persisted.version === "number" ? persisted.version : 0;
-  if (fromVersion >= CONFIG_SCHEMA_VERSION) return { migrated: persisted, changed: false };
-
-  // Shallow-clone top level + the nested blocks we may touch.
-  const out: Record<string, unknown> = { ...persisted };
-  const tc = { ...((out.toolCompression as Record<string, unknown>) ?? {}) };
-  let touched = false;
-
-  // v2 → v3:
-  //  - bashMaxOutputLines: old default 30 was too aggressive; clipped legitimate
-  //    code/config reads. New default is 120. Bump only if the persisted value
-  //    still matches the old default (= user never tuned it).
-  //  - alwaysRaw: add schema-shaped extensions (.sql, .prisma, .graphql, .proto)
-  //    if they're missing. These were never compressible safely; the previous
-  //    release just didn't list them.
-  //  - fileMinLinesForLLMSummary: defunct setting (file:llm path removed) but
-  //    leave it in place to avoid spurious diffs.
-  if (fromVersion < 3) {
-    if (tc.bashMaxOutputLines === 30) {
-      tc.bashMaxOutputLines = 120;
-      touched = true;
-    }
-    const ar = Array.isArray(tc.alwaysRaw) ? [...(tc.alwaysRaw as string[])] : [];
-    const newEntries = ["*.sql", "*.prisma", "*.graphql", "*.proto"];
-    let arChanged = false;
-    for (const entry of newEntries) {
-      if (!ar.includes(entry)) { ar.push(entry); arChanged = true; }
-    }
-    if (arChanged) {
-      tc.alwaysRaw = ar;
-      touched = true;
-    }
+export function migrateConfig(raw: JsonObject): JsonObject {
+  const version = typeof raw.version === "number" ? raw.version : 0;
+  if (version >= CONFIG_SCHEMA_VERSION) return raw;
+  const out: JsonObject = { version: CONFIG_SCHEMA_VERSION };
+  for (const key of ["ollama", "model", "hardware"]) if (isObject(raw[key])) out[key] = raw[key];
+  if (isObject(raw.toolCompression) && raw.toolCompression.enabled === false) out.trimming = { mode: "off" };
+  if (isObject(raw.search) && typeof raw.search.ripgrepPath === "string") {
+    out.search = { ripgrepPath: raw.search.ripgrepPath };
   }
-
-  if (touched) out.toolCompression = tc;
-  out.version = CONFIG_SCHEMA_VERSION;
-  // version bump alone is also a change to persist — keeps subsequent loads fast.
-  return { migrated: out, changed: true };
+  return out;
 }
 
-function stripEphemeralFields(raw: Record<string, unknown>): Record<string, unknown> {
-  if (raw.codebaseIndex && typeof raw.codebaseIndex === "object") {
-    const ci = { ...(raw.codebaseIndex as Record<string, unknown>) };
-    for (const field of EPHEMERAL_INDEX_FIELDS) delete ci[field];
-    return { ...raw, codebaseIndex: ci };
+/** A cloned repository must not be able to choose programs that cctx runs. */
+function safeProjectOverrides(raw: JsonObject): JsonObject {
+  const out: JsonObject = {};
+  for (const key of ["trimming", "codebaseIndex"]) if (isObject(raw[key])) out[key] = raw[key];
+  if (isObject(raw.search)) {
+    const { ripgrepPath: _ignored, ...rest } = raw.search;
+    out.search = rest;
   }
-  return raw;
+  return out;
+}
+
+function readQuietly(path: string): JsonObject {
+  if (!existsSync(path)) return {};
+  try {
+    const v = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return isObject(v) ? v : {};
+  } catch {
+    return {};
+  }
 }
 
 export function loadConfig(cwd: string = process.cwd()): CctxConfig {
-  let cfg = DEFAULT_CONFIG;
-  if (existsSync(paths.globalConfig)) {
-    try {
-      const persisted = JSON.parse(readFileSync(paths.globalConfig, "utf8")) as Record<string, unknown>;
-
-      // Auto-migrate stale defaults from older releases. Runs once per upgrade:
-      // after the migrated config is written back, fromVersion === CONFIG_SCHEMA_VERSION
-      // on subsequent loads and the migration is a no-op. We do this BEFORE
-      // stripEphemeralFields so the migration sees what the user actually persisted.
-      const { migrated, changed } = migrateConfig(persisted);
-      if (changed) {
-        try {
-          ensureCctxDirs();
-          writeFileSync(paths.globalConfig, JSON.stringify(migrated, null, 2) + "\n", "utf8");
-        } catch {
-          // If we can't write back (read-only FS, permissions, etc.) the in-memory
-          // migrated values still take effect for this process. The migration will
-          // re-run next launch — still safe because the steps are idempotent.
-        }
-      }
-
-      const raw = stripEphemeralFields(migrated);
-      cfg = deepMerge(cfg, raw);
-    } catch {
-      // Corrupt global config — fall back to defaults rather than crashing.
-    }
-  }
-  const projCfg = projectConfigPath(cwd);
-  if (existsSync(projCfg)) {
-    try {
-      const raw = JSON.parse(readFileSync(projCfg, "utf8"));
-      cfg = deepMerge(cfg, raw);
-    } catch {
-      // Same for project config.
-    }
-  }
+  let cfg = mergeKnown(DEFAULT_CONFIG, migrateConfig(readQuietly(paths.globalConfig)));
+  cfg = mergeKnown(cfg, safeProjectOverrides(readQuietly(projectConfigPath(cwd))));
+  const env = process.env.CCTX_MODE;
+  if (env === "on" || env === "observe" || env === "off") cfg = { ...cfg, trimming: { ...cfg.trimming, mode: env } };
+  cfg.version = CONFIG_SCHEMA_VERSION;
   return cfg;
 }
 
-/** Fields that should never be persisted — they are code defaults and must stay live. */
-const EPHEMERAL_INDEX_FIELDS: Array<keyof CctxConfig["codebaseIndex"]> = ["extensions", "excludeDirs"];
-
-export function saveGlobalConfig(cfg: CctxConfig): void {
-  ensureCctxDirs();
-  const toSave: CctxConfig = { ...cfg, codebaseIndex: { ...cfg.codebaseIndex } };
-  for (const field of EPHEMERAL_INDEX_FIELDS) {
-    delete (toSave.codebaseIndex as Record<string, unknown>)[field];
-  }
-  writeFileSync(paths.globalConfig, JSON.stringify(toSave, null, 2) + "\n", "utf8");
-}
-
-export function saveProjectConfig(partial: Partial<CctxConfig>, cwd: string = process.cwd()): void {
-  ensureProjectDirs(cwd);
-  const path = projectConfigPath(cwd);
-  let existing: Partial<CctxConfig> = {};
-  if (existsSync(path)) {
-    try {
-      existing = JSON.parse(readFileSync(path, "utf8"));
-    } catch {
-      existing = {};
-    }
-  }
-  const merged = deepMerge(existing as CctxConfig, partial);
-  writeFileSync(path, JSON.stringify(merged, null, 2) + "\n", "utf8");
-}
-
-export function setConfigValue(key: string, value: string): void {
-  const cfg = loadConfig();
-  const parts = key.split(".");
-  let cursor: Record<string, unknown> = cfg as unknown as Record<string, unknown>;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const seg = parts[i]!;
-    const next = cursor[seg];
-    if (typeof next !== "object" || next === null) {
-      throw new Error(`Config path '${key}' does not exist (stopped at '${seg}')`);
-    }
-    cursor = next as Record<string, unknown>;
-  }
-  const leaf = parts[parts.length - 1]!;
-  if (!(leaf in cursor)) {
-    throw new Error(`Config path '${key}' does not exist (no key '${leaf}')`);
-  }
-  cursor[leaf] = coerce(value);
-  saveGlobalConfig(cfg);
-}
-
-function coerce(v: string): string | number | boolean {
-  if (v === "true") return true;
-  if (v === "false") return false;
-  if (/^-?\d+$/.test(v)) return Number.parseInt(v, 10);
-  if (/^-?\d+\.\d+$/.test(v)) return Number.parseFloat(v);
-  return v;
+function lookup(obj: unknown, key: string): unknown {
+  return key.split(".").reduce<unknown>((acc, part) => (isObject(acc) && Object.hasOwn(acc, part) ? acc[part] : undefined), obj);
 }
 
 export function getConfigValue(key: string): unknown {
-  const cfg = loadConfig();
-  return key.split(".").reduce<unknown>((acc, part) => {
-    if (acc && typeof acc === "object" && part in (acc as Record<string, unknown>)) {
-      return (acc as Record<string, unknown>)[part];
-    }
-    return undefined;
-  }, cfg);
+  return lookup(loadConfig(), key);
+}
+
+/** Store one setting, leaving every other stored setting as it was. */
+export function setConfigValue(key: string, value: string | number | boolean): void {
+  const def = lookup(DEFAULT_CONFIG, key);
+  if (def === undefined || key === "version") throw new CctxError("CONFIG_KEY", `No config key: ${key}`);
+  if (typeof def === "object") throw new CctxError("CONFIG_KEY", `${key} is a group or list; edit ${paths.globalConfig} instead`);
+  let parsed: unknown = value;
+  if (typeof def === "boolean" && typeof value === "string") {
+    parsed = value === "true" ? true : value === "false" ? false : value;
+  }
+  if (typeof def === "number" && typeof value === "string") {
+    parsed = value.trim() !== "" && Number.isFinite(Number(value)) ? Number(value) : value;
+  }
+  if (typeof parsed !== typeof def) throw new CctxError("CONFIG_VALUE", `${key} must be a ${typeof def}`);
+  if (ENUMS[key] && !ENUMS[key].includes(String(parsed))) {
+    throw new CctxError("CONFIG_VALUE", `${key} must be one of: ${ENUMS[key].join(", ")}`);
+  }
+  const doc = migrateConfig(readJsonObject(paths.globalConfig));
+  doc.version = CONFIG_SCHEMA_VERSION;
+  const parts = key.split(".");
+  let cursor = doc;
+  for (const part of parts.slice(0, -1)) {
+    if (!isObject(cursor[part])) cursor[part] = {};
+    cursor = cursor[part] as JsonObject;
+  }
+  cursor[parts.at(-1)!] = parsed;
+  writeFileAtomic(paths.globalConfig, JSON.stringify(doc, null, 2) + "\n");
 }

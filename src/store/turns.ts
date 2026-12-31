@@ -28,7 +28,7 @@ export function recordTurn(args: {
          VALUES (?, ?, ?, ?, ?, 0, ?)`,
       )
       .run(args.sessionId, next.idx, args.prompt, args.response, args.rawTokensEst, Date.now());
-    return db.prepare(`SELECT * FROM turns WHERE id = ?`).get(info.lastInsertRowid) as TurnRow;
+    return db.prepare(`SELECT * FROM turns WHERE id = ?`).get(info.lastInsertRowid) as unknown as TurnRow;
   });
   return tx();
 }
@@ -37,14 +37,14 @@ export function listTurns(sessionId: string, cwd: string = process.cwd()): TurnR
   const db = getDb(cwd);
   return db
     .prepare(`SELECT * FROM turns WHERE session_id = ? ORDER BY turn_index ASC`)
-    .all(sessionId) as TurnRow[];
+    .all(sessionId) as unknown as TurnRow[];
 }
 
 export function listPendingTurns(sessionId: string, cwd: string = process.cwd()): TurnRow[] {
   const db = getDb(cwd);
   return db
     .prepare(`SELECT * FROM turns WHERE session_id = ? AND summarized = 0 ORDER BY turn_index ASC`)
-    .all(sessionId) as TurnRow[];
+    .all(sessionId) as unknown as TurnRow[];
 }
 
 export function markTurnSummarized(turnId: number, cwd: string = process.cwd()): void {
