@@ -1,1 +1,1 @@
-Reduce Claude Code token usage by 70-90% using a free local LLM (Ollama). MCP server + Stop hook with codebase indexing, tool output compression, and turn summarization.
+Fewer wasted input tokens in Claude Code: exact answers about your code and git changes, and trimmed command output. Local and free, no model needed.

@@ -1,0 +1,11 @@
+{
+  "name": "cctx",
+  "owner": { "name": "Anil Nayak" },
+  "plugins": [
+    {
+      "name": "cctx",
+      "description": "Trims noisy command output without losing errors, and answers code searches in one call.",
+      "source": { "source": "npm", "package": "cctx-optimizer" }
+    }
+  ]
+}

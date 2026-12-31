@@ -79,6 +79,8 @@ export function queueSummarization(sessionId: string, cwd: string = process.cwd(
 export async function flushSession(sessionId: string, cwd: string = process.cwd()): Promise<void> {
   // Step 1: flush pending turn summarizations
   await queueSummarization(sessionId, cwd);
+  // The hook process exits after this function, so finish background work first.
+  await consolidationInFlight.get(sessionId);
 
   // Step 2: extract project-level knowledge from all session summaries (Feature 1)
   //

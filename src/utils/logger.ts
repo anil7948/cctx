@@ -1,58 +1,17 @@
-import chalk from "chalk";
-
 type Level = "debug" | "info" | "warn" | "error";
+const ORDER: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
-const LEVEL_ORDER: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
-
-function currentLevel(): Level {
-  const env = (process.env.CCTX_LOG_LEVEL ?? "info").toLowerCase();
-  return (["debug", "info", "warn", "error"] as Level[]).includes(env as Level) ? (env as Level) : "info";
-}
-
-function shouldLog(level: Level): boolean {
-  return LEVEL_ORDER[level] >= LEVEL_ORDER[currentLevel()];
-}
-
-function fmt(level: Level, msg: string): string {
-  const tag = {
-    debug: chalk.gray("debug"),
-    info: chalk.cyan("info "),
-    warn: chalk.yellow("warn "),
-    error: chalk.red("error"),
-  }[level];
-  return `${chalk.gray(new Date().toISOString())} ${tag} ${msg}`;
-}
-
-// MCP servers communicate over stdio; logging to stdout corrupts the protocol.
-// All log output goes to stderr.
-function write(line: string): void {
-  process.stderr.write(line + "\n");
+// stdout carries the MCP protocol and hook replies, so logs go to stderr only.
+function write(level: Level, msg: string, detail?: unknown): void {
+  const min = ORDER[(process.env.CCTX_LOG_LEVEL ?? "warn") as Level] ?? ORDER.warn;
+  if (ORDER[level] < min) return;
+  const extra = detail === undefined ? "" : ` ${detail instanceof Error ? detail.message : JSON.stringify(detail)}`;
+  process.stderr.write(`cctx ${level}: ${msg}${extra}\n`);
 }
 
 export const log = {
-  debug(msg: string, meta?: unknown): void {
-    if (!shouldLog("debug")) return;
-    write(fmt("debug", meta ? `${msg} ${safeJson(meta)}` : msg));
-  },
-  info(msg: string, meta?: unknown): void {
-    if (!shouldLog("info")) return;
-    write(fmt("info", meta ? `${msg} ${safeJson(meta)}` : msg));
-  },
-  warn(msg: string, meta?: unknown): void {
-    if (!shouldLog("warn")) return;
-    write(fmt("warn", meta ? `${msg} ${safeJson(meta)}` : msg));
-  },
-  error(msg: string, err?: unknown): void {
-    if (!shouldLog("error")) return;
-    const detail = err instanceof Error ? `${err.message}\n${err.stack ?? ""}` : err ? safeJson(err) : "";
-    write(fmt("error", detail ? `${msg} — ${detail}` : msg));
-  },
+  debug: (msg: string, detail?: unknown) => write("debug", msg, detail),
+  info: (msg: string, detail?: unknown) => write("info", msg, detail),
+  warn: (msg: string, detail?: unknown) => write("warn", msg, detail),
+  error: (msg: string, detail?: unknown) => write("error", msg, detail),
 };
-
-function safeJson(v: unknown): string {
-  try {
-    return JSON.stringify(v);
-  } catch {
-    return String(v);
-  }
-}

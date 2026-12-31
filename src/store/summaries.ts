@@ -51,6 +51,6 @@ export function listSummaries(sessionId: string, cwd: string = process.cwd()): A
        WHERE s.session_id = ?
        ORDER BY t.turn_index ASC`,
     )
-    .all(sessionId) as SummaryRow[];
+    .all(sessionId) as unknown as SummaryRow[];
   return rows.map((r) => ({ ...r, parsed: JSON.parse(r.summary_json) as SummaryJson }));
 }

@@ -1,42 +1,55 @@
 # Contributing to cctx
 
-Thanks for your interest. Contributions are welcome — bug fixes, new compression strategies, model support improvements, and documentation.
+Bug fixes, better answers and support for more languages and tools are welcome.
 
 ## Setup
 
+Use Node.js 22.16 or a newer 22.x, or 24 or newer.
+
 ```bash
-git clone <repo>
+git clone https://github.com/anil7948/cctx
 cd cctx
-npm install
-npm run dev    # TypeScript watch mode
+npm install          # also builds dist/
+npm run typecheck
+npm test
 ```
+
+To try your build in Claude Code, run `npm link` and `cctx setup`. After a change, `npm run build` is enough; restart Claude Code to reload the MCP server.
 
 ## Project structure
 
 ```
 src/
-├── cli/          CLI commands: setup, daemon, session, index, doctor, config
-├── mcp/          MCP server and 11 tool definitions
-├── indexer/      Layer 1: file walker, LLM summarizer, semantic map builder
-├── compressor/   Layer 2: per-tool compression dispatcher and strategies
-├── summarizer/   Layer 3: turn summarization engine and async queue
-├── ollama/       Daemon manager, binary installer, REST client
-├── store/        SQLite repositories (sessions, turns, summaries, file index)
-└── utils/        Config, paths, logger, tokenizer, error types
+├── claude/      Claude Code settings: hooks, MCP registration, the session rule, upgrade from 1.x
+├── cli/         commands
+├── hook/        what each Claude Code hook does
+├── index/       which files are indexed, and how they are split into declarations
+├── mcp/         the MCP server and its two tools
+├── search/      ask_code and ask_changes
+├── store/       SQLite database
+├── trim/        shortening of command output
+├── summarizer/  optional memory: notes written by a local model
+├── ollama/      optional memory: the model server
+└── utils/       config, paths, safe file writes
+test/            tests; they run the built files in a temporary home folder
 ```
 
-## Before submitting a PR
+## What a change must do
 
-- `npm run build` must pass (zero TypeScript errors)
-- `npm run typecheck` must pass
-- If your change touches compression logic, add a short description of what output formats it handles and what it drops
+cctx exists to cut the input tokens Claude Code sends. A change should
+
+1. lower the tokens of a whole session, not only of one tool call,
+2. return complete, exact code that Claude can act on, never a summary presented as code,
+3. be something Claude really uses.
+
+Measure this, and put the result in the pull request. Fix causes rather than single cases, and add a test that fails without your change.
 
 ## What we won't merge
 
-- Changes that add network calls outside of Ollama's local REST API
-- Changes that require user credentials or external APIs
-- Compression strategies that might drop error messages or line numbers (precision over size)
+- Network calls outside the optional memory feature, paid services or accounts
+- Hooks that grant permissions, or that do not let the original through when in doubt
+- Trimming that can drop error messages or change file contents
 
-## Reporting a security issue
+## Security issues
 
-Please email rather than open a public issue. See [SECURITY.md](SECURITY.md).
+Please report them privately. See [SECURITY.md](SECURITY.md).

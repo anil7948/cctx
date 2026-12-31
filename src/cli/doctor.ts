@@ -1,135 +1,65 @@
-import { existsSync } from "node:fs";
-import { daemonStatus } from "../ollama/manager.js";
+import { commandProblem, mcpEntry, pluginEnabled, projectHooks, registeredHooks, wantedHooks } from "../claude/integration.js";
+import { indexStatus } from "../index/status.js";
 import { clientFromConfig } from "../ollama/client.js";
 import { loadConfig } from "../utils/config.js";
-import { isMcpRegistered } from "../mcp/register.js";
-import { isStopHookRegistered, isCompressHookRegistered } from "./hooks.js";
-import { isOllamaInstalled } from "../ollama/installer.js";
-import { lastIndexRun, listFileIndex } from "../store/file-index.js";
-import { summarizeTurn } from "../summarizer/engine.js";
-import { paths } from "../utils/paths.js";
-import { fmt } from "./format.js";
-
-interface Check {
-  name: string;
-  ok: boolean;
-  detail: string;
-  fix?: string;
-}
+import { runtimeProblem } from "../store/sqlite.js";
+import { withRepair } from "../store/db.js";
+import { folderProblem, projectRoot } from "../utils/paths.js";
+import { bold, fail, ok, warn } from "./ui.js";
 
 export async function doctor(): Promise<void> {
+  let bad = 0;
+  const check = async (name: string, fn: () => Promise<string> | string): Promise<void> => {
+    try {
+      ok(`${name}: ${await fn()}`);
+    } catch (e) {
+      bad++;
+      fail(`${name}: ${(e as Error).message}`);
+    }
+  };
   const cfg = loadConfig();
-  const checks: Check[] = [];
-
-  checks.push({
-    name: "Ollama binary",
-    ok: cfg.ollama.managedByUser || isOllamaInstalled(),
-    detail: cfg.ollama.managedByUser ? "(user-managed)" : paths.ollamaBinary,
-    fix: "cctx setup",
+  // Hooks set up by hand for one project are a choice, so do not push global setup.
+  const local = registeredHooks().length === 0 ? projectHooks(projectRoot()) : [];
+  await check("Node", () => {
+    const problem = runtimeProblem();
+    if (problem) throw new Error(problem);
+    return process.version;
   });
-
-  const status = await daemonStatus();
-  checks.push({
-    name: "Daemon running",
-    ok: status.reachable,
-    detail: status.reachable ? `pid ${status.pid ?? "?"} port ${status.port}` : "not reachable",
-    fix: "cctx daemon start",
+  await check("Claude Code hooks", () => {
+    if (pluginEnabled()) return "provided by the plugin";
+    if (local.length) return `${local.join(", ")}, in this project only`;
+    const have = registeredHooks();
+    const missing = Object.keys(wantedHooks(cfg)).filter((e) => !have.includes(e));
+    if (missing.length) throw new Error(`${missing.join(", ")} not registered. Run \`cctx setup\`.`);
+    return have.join(", ");
   });
-
-  let modelOk = false;
-  let modelDetail = "skipped (daemon down)";
-  if (status.reachable) {
-    try {
+  await check("MCP server", () => {
+    if (pluginEnabled()) return "provided by the plugin";
+    if (!mcpEntry() && local.length) return "not connected (ask_code is optional)";
+    const entry = mcpEntry();
+    if (!entry) throw new Error("not registered. Run `cctx setup`.");
+    // The Node or cctx it names may have been removed or replaced since setup.
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    const problem = args.at(-1) === "mcp" ? commandProblem(String(entry.command), args.slice(0, -1)) : null;
+    if (problem) throw new Error(`registered, but ${problem} Run \`cctx setup\`.`);
+    return "registered";
+  });
+  await check("Code index", async () => {
+    const folder = folderProblem();
+    if (folder) return `none here. ${folder}`;
+    const s = await withRepair(() => indexStatus());
+    if (!s.ripgrep) warn("ripgrep not found: search still works, but matches whole words only. Install `rg` to improve it.");
+    return `${s.files} files, ${s.waiting} to refresh on the next search`;
+  });
+  await check("Trimming", () => (cfg.trimming.mode === "on" ? "on" : `${cfg.trimming.mode} (cctx config set trimming.mode on)`));
+  if (cfg.memory.enabled) {
+    await check("Memory", async () => {
       const client = clientFromConfig(cfg.ollama.port);
-      const models = await client.listModels();
-      modelOk = models.some((m) => m === cfg.model.active || m.startsWith(`${cfg.model.active}:`));
-      modelDetail = modelOk ? `${cfg.model.active} installed` : `${cfg.model.active} NOT installed`;
-    } catch (e) {
-      modelDetail = (e as Error).message;
-    }
-  }
-  checks.push({
-    name: "Active model",
-    ok: modelOk,
-    detail: modelDetail,
-    fix: `cctx model pull ${cfg.model.active}`,
-  });
-
-  checks.push({
-    name: "Claude Code MCP",
-    ok: isMcpRegistered(),
-    detail: isMcpRegistered()
-      ? "registered"
-      : existsSync(paths.claudeJson)
-        ? "not registered  →  cctx setup"
-        : "~/.claude.json not found  →  cctx setup",
-    fix: "cctx setup",
-  });
-
-  checks.push({
-    name: "Stop hook",
-    ok: isStopHookRegistered(),
-    detail: isStopHookRegistered()
-      ? `registered (${paths.claudeSettings})`
-      : existsSync(paths.claudeSettings)
-        ? "not registered"
-        : "~/.claude/settings.json not found",
-    fix: "cctx setup",
-  });
-
-  checks.push({
-    name: "PostToolUse compress hook",
-    ok: isCompressHookRegistered(),
-    detail: isCompressHookRegistered()
-      ? `registered (${paths.claudeSettings})`
-      : existsSync(paths.claudeSettings)
-        ? "not registered"
-        : "~/.claude/settings.json not found",
-    fix: "cctx setup",
-  });
-
-  const indexed = listFileIndex();
-  const last = lastIndexRun();
-  checks.push({
-    name: "Codebase index",
-    ok: indexed.length > 0,
-    detail: last
-      ? `${indexed.length} files, last run ${new Date(last.ran_at).toISOString()}`
-      : "never indexed",
-    fix: "cctx index run",
-  });
-
-  let summarizerOk = false;
-  let summarizerDetail = "skipped";
-  if (modelOk) {
-    try {
-      const start = Date.now();
-      await summarizeTurn("What is 2 + 2?", "It equals 4.");
-      summarizerOk = true;
-      summarizerDetail = `${((Date.now() - start) / 1000).toFixed(1)}s`;
-    } catch (e) {
-      summarizerDetail = (e as Error).message;
-    }
-  }
-  checks.push({
-    name: "Summarizer",
-    ok: summarizerOk,
-    detail: summarizerDetail,
-    fix: "cctx daemon restart",
-  });
-
-  let allOk = true;
-  for (const c of checks) {
-    const marker = c.ok ? fmt.ok("") : fmt.err("");
-    const fixHint = !c.ok && c.fix ? fmt.dim(`  →  ${c.fix}`) : "";
-    console.log(`${marker} ${c.name.padEnd(20)} ${c.detail}${fixHint}`);
-    if (!c.ok) allOk = false;
-  }
-  console.log("");
-  if (allOk) {
-    console.log(fmt.ok("All checks passed."));
-  } else {
-    console.log(fmt.warn("Some checks failed — run the suggested commands above, or run `cctx setup` to repair everything."));
-    process.exitCode = 1;
-  }
+      if (!(await client.ping())) throw new Error(`Ollama is not answering on port ${cfg.ollama.port}. Run \`cctx memory enable\`.`);
+      if (!(await client.hasModel(cfg.model.active))) throw new Error(`model ${cfg.model.active} is missing. Run \`cctx memory enable\`.`);
+      return `on, using ${cfg.model.active}`;
+    });
+  } else ok("Memory: off");
+  console.log(bad ? `\n${bold(`${bad} problem(s) found.`)}` : "\nEverything looks fine.");
+  if (bad) process.exitCode = 1;
 }
