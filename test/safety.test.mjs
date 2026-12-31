@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { HOME, lib, project, REPO, runHook, write } from "./setup.mjs";
@@ -30,6 +30,28 @@ test("hooks: 1.x entries are replaced, everyone else's stay, repeat is a no-op, 
   assert.deepEqual(now.hooks.Stop, before.hooks.Stop);
   assert.match(readFileSync(settings, "utf8"), /^\{\n {4}"/);
   assert.ok(existsSync(`${settings}.cctx-backup`));
+});
+
+test("files another program has open are still updated", async () => {
+  /** Another process that keeps a file open for a moment, as Claude Code does while reading it. */
+  const hold = async (path) => {
+    const p = spawn(process.execPath, ["-e", "require('fs').openSync(process.argv[1], 'r'); console.log('open'); setTimeout(() => {}, 700)", path], { stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise((r) => p.stdout.once("data", r));
+    return p;
+  };
+  put("{}");
+  const reader = await hold(settings);
+  if (process.platform === "win32") {
+    writeFileSync(`${settings}.new`, "{}");
+    assert.throws(() => renameSync(`${settings}.new`, settings), /EPERM|EACCES|EBUSY/, "Windows refuses at first");
+  }
+  assert.equal(lib.syncHooks(lib.wantedHooks(lib.DEFAULT_CONFIG)), true);
+  assert.ok(JSON.parse(readFileSync(settings, "utf8")).hooks.SessionStart);
+  assert.deepEqual(readdirSync(dirname(settings)).filter((f) => f.endsWith(".tmp")), []);
+  reader.kill();
+  const cli = await hold(join(REPO, "dist/cli.js"));
+  assert.equal(spawnSync(process.execPath, ["scripts/build.mjs"], { cwd: REPO }).status, 0);
+  cli.kill();
 });
 
 test("hooks written by the built CLI are recognised, and uninstall puts settings back", () => {

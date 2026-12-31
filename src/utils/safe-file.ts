@@ -38,6 +38,22 @@ export function readJsonObject(path: string): JsonObject {
   return parsed;
 }
 
+/**
+ * Rename over a file. Windows refuses while any program has the target open,
+ * as Claude Code has its settings when it reads them, so wait for up to two
+ * seconds. Elsewhere open files do not matter and an error is final.
+ */
+function replaceFile(from: string, to: string): void {
+  for (let tries = process.platform === "win32" ? 40 : 0; ; tries--) {
+    try {
+      return renameSync(from, to);
+    } catch (e) {
+      if (tries <= 0 || !["EPERM", "EACCES", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
 export function writeFileAtomic(path: string, content: string, opts: { backup?: boolean; mode?: number } = {}): boolean {
   const target = existsSync(path) ? realpathSync(path) : path;
   const exists = existsSync(target);
@@ -48,7 +64,7 @@ export function writeFileAtomic(path: string, content: string, opts: { backup?: 
   const tmp = `${target}.cctx-${process.pid}-${Date.now()}.tmp`;
   try {
     writeFileSync(tmp, content, { encoding: "utf8", mode });
-    renameSync(tmp, target);
+    replaceFile(tmp, target);
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;
